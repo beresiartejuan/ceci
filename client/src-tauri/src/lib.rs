@@ -1,7 +1,9 @@
 //! Backend del cliente: habla con el worker por HTTP/SSE (sobre Tailscale)
 //! y expone comandos tipados al frontend Svelte.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -50,6 +52,8 @@ struct AppState {
     settings_path: PathBuf,
     /// Se incrementa al cambiar la URL para cortar el loop SSE anterior.
     sse_generation: AtomicU64,
+    /// Respuestas de IA en curso, para poder cancelarlas.
+    chat_streams: Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -173,6 +177,143 @@ async fn gh_logout(state: State<'_, AppState>) -> CmdResult<()> {
 }
 
 #[tauri::command]
+async fn file_roots(state: State<'_, AppState>) -> CmdResult<SearchRootsInfo> {
+    state.get("/files/roots").await
+}
+
+#[tauri::command]
+async fn search_files(state: State<'_, AppState>, request: FileSearchRequest) -> CmdResult<FileSearchResponse> {
+    state.post("/files/search", &request).await
+}
+
+// ---------------------------------------------------------------- IA
+
+#[tauri::command]
+async fn ai_settings(state: State<'_, AppState>) -> CmdResult<AiSettings> {
+    state.get("/ai/settings").await
+}
+
+#[tauri::command]
+async fn ai_upsert_provider(state: State<'_, AppState>, input: AiProviderInput) -> CmdResult<AiSettings> {
+    state.send(state.http.put(state.url("/ai/providers")?).json(&input)).await
+}
+
+#[tauri::command]
+async fn ai_delete_provider(state: State<'_, AppState>, id: String) -> CmdResult<AiSettings> {
+    state.send(state.http.delete(state.url(&format!("/ai/providers/{id}"))?)).await
+}
+
+#[tauri::command]
+async fn ai_set_defaults(state: State<'_, AppState>, defaults: AiDefaults) -> CmdResult<AiSettings> {
+    state.send(state.http.put(state.url("/ai/defaults")?).json(&defaults)).await
+}
+
+#[tauri::command]
+async fn ai_models(state: State<'_, AppState>, provider_id: String) -> CmdResult<Vec<String>> {
+    state.get(&format!("/ai/providers/{provider_id}/models")).await
+}
+
+#[tauri::command]
+async fn list_conversations(state: State<'_, AppState>) -> CmdResult<Vec<ConversationSummary>> {
+    state.get("/ai/conversations").await
+}
+
+#[tauri::command]
+async fn create_conversation(state: State<'_, AppState>, request: NewConversation) -> CmdResult<Conversation> {
+    state.post("/ai/conversations", &request).await
+}
+
+#[tauri::command]
+async fn get_conversation(state: State<'_, AppState>, id: String) -> CmdResult<Conversation> {
+    state.get(&format!("/ai/conversations/{id}")).await
+}
+
+#[tauri::command]
+async fn update_conversation(state: State<'_, AppState>, id: String, update: ConversationUpdate) -> CmdResult<Conversation> {
+    state.send(state.http.patch(state.url(&format!("/ai/conversations/{id}"))?).json(&update)).await
+}
+
+#[tauri::command]
+async fn delete_conversation(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.send(state.http.delete(state.url(&format!("/ai/conversations/{id}"))?)).await
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatStreamPayload {
+    request_id: String,
+    conversation_id: String,
+    event: ChatStreamEvent,
+}
+
+/// Envía un mensaje y reenvía la respuesta al frontend como eventos
+/// `chat-stream`. Devuelve en cuanto el worker acepta el pedido.
+#[tauri::command]
+async fn chat_send(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request_id: String,
+    conversation_id: String,
+    message: SendMessage,
+) -> CmdResult<()> {
+    let url = state.url(&format!("/ai/conversations/{conversation_id}/messages"))?;
+    let res = state.stream_http.post(url).json(&message).send().await.map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        let status = res.status();
+        let text = res.text().await.unwrap_or_default();
+        return Err(serde_json::from_str::<ApiError>(&text).map(|e| e.error).unwrap_or_else(|_| format!("{status}: {text}")));
+    }
+
+    let rid = request_id.clone();
+    let app2 = app.clone();
+    let handle = tauri::async_runtime::spawn(async move {
+        let emit = |event: ChatStreamEvent| {
+            let _ = app2.emit(
+                "chat-stream",
+                ChatStreamPayload { request_id: rid.clone(), conversation_id: conversation_id.clone(), event },
+            );
+        };
+        let mut stream = res.bytes_stream();
+        let mut buf = String::new();
+        let mut finished = false;
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(e) => {
+                    emit(ChatStreamEvent::Error { error: format!("se cortó la conexión con el worker: {e}") });
+                    finished = true;
+                    break;
+                }
+            };
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(end) = buf.find("\n\n") {
+                let block: String = buf.drain(..end + 2).collect();
+                let data: String = block.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim_start).collect();
+                if let Ok(ev) = serde_json::from_str::<ChatStreamEvent>(&data) {
+                    finished |= matches!(ev, ChatStreamEvent::Done { .. } | ChatStreamEvent::Error { .. });
+                    emit(ev);
+                }
+            }
+        }
+        if !finished {
+            emit(ChatStreamEvent::Error { error: "el worker cerró el stream sin terminar la respuesta".into() });
+        }
+        app2.state::<AppState>().chat_streams.lock().unwrap().remove(&rid);
+    });
+    state.chat_streams.lock().unwrap().insert(request_id, handle);
+    Ok(())
+}
+
+/// Cancela una respuesta en curso: al cortar la conexión, el worker corta
+/// también la petición al proveedor y guarda lo que llegó hasta ahí.
+#[tauri::command]
+fn chat_cancel(state: State<'_, AppState>, request_id: String) {
+    if let Some(handle) = state.chat_streams.lock().unwrap().remove(&request_id) {
+        handle.abort();
+    }
+}
+
+#[tauri::command]
 async fn list_jobs(state: State<'_, AppState>) -> CmdResult<Vec<Job>> {
     state.get("/jobs").await
 }
@@ -251,6 +392,7 @@ pub fn run() {
                 settings: RwLock::new(settings),
                 settings_path,
                 sse_generation: AtomicU64::new(0),
+                chat_streams: Mutex::new(HashMap::new()),
             });
             start_event_loop(app.handle().clone());
             Ok(())
@@ -270,6 +412,20 @@ pub fn run() {
             gh_login_token,
             gh_logout,
             list_jobs,
+            file_roots,
+            search_files,
+            ai_settings,
+            ai_upsert_provider,
+            ai_delete_provider,
+            ai_set_defaults,
+            ai_models,
+            list_conversations,
+            create_conversation,
+            get_conversation,
+            update_conversation,
+            delete_conversation,
+            chat_send,
+            chat_cancel,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la aplicación");

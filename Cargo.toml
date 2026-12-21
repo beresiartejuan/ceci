@@ -15,6 +15,14 @@ anyhow = "1"
 tracing = "0.1"
 
 # Los perfiles tienen que vivir en la raíz del workspace.
+[profile.dev]
+# Sólo números de línea para nuestro código (alcanza para backtraces legibles)
+# y nada de info de depuración en dependencias: target/debug ocupa mucho menos.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 codegen-units = 1
 lto = true

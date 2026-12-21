@@ -5,6 +5,8 @@
   import LocalRepos from "$lib/LocalRepos.svelte";
   import RemoteRepos from "$lib/RemoteRepos.svelte";
   import SettingsView from "$lib/SettingsView.svelte";
+  import FileSearch from "$lib/FileSearch.svelte";
+  import Chat from "$lib/Chat.svelte";
   import JobsPanel from "$lib/JobsPanel.svelte";
 
   onMount(() => {
@@ -14,6 +16,8 @@
   const nav: { id: View; label: string; icon: string }[] = [
     { id: "local", label: "Repos locales", icon: "folder" },
     { id: "github", label: "GitHub", icon: "github" },
+    { id: "files", label: "Archivos", icon: "search" },
+    { id: "chat", label: "Chat IA", icon: "sparkles" },
     { id: "settings", label: "Ajustes", icon: "settings" },
   ];
 
@@ -59,7 +63,7 @@
     </div>
   </aside>
 
-  <main>
+  <main class={{ full: app.view === "chat" }}>
     {#if !app.settings?.workerUrl && app.view !== "settings"}
       <div class="banner">
         <Icon name="alert" size={15} />
@@ -77,6 +81,10 @@
       <LocalRepos />
     {:else if app.view === "github"}
       <RemoteRepos />
+    {:else if app.view === "files"}
+      <FileSearch />
+    {:else if app.view === "chat"}
+      <Chat />
     {:else}
       <SettingsView />
     {/if}
@@ -194,6 +202,12 @@
   main {
     overflow: auto;
     padding: 26px 32px 90px;
+  }
+  main.full {
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 16px;
+    overflow: hidden;
   }
   main :global(.page-head) {
     display: flex;

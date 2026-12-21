@@ -4,6 +4,7 @@
   import { api } from "./api";
   import { formatBytes } from "./format";
   import Icon from "./Icon.svelte";
+  import AiProviders from "./AiProviders.svelte";
 
   let workerUrl = $state(app.settings?.workerUrl ?? "");
   let root = $state(app.status?.githubRoot ?? "");
@@ -211,6 +212,9 @@
       </div>
     {/if}
   </section>
+
+  <!-- ------------------------------------------------ IA -->
+  <AiProviders />
 </div>
 
 <style>

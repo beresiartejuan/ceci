@@ -6,10 +6,13 @@
 //! - `CECI_BIND`: dirección completa `ip:puerto` donde escuchar.
 //! - `CECI_PORT`: puerto (si no se define `CECI_BIND`).
 
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use ceci_protocol::{DEFAULT_PORT, WorkerConfig};
+use ceci_protocol::{AiProviderInfo, DEFAULT_PORT, WorkerConfig};
 use serde::{Deserialize, Serialize};
 
 /// Archivo completo del worker. `WorkerConfig` (lo que el cliente puede
@@ -25,6 +28,70 @@ pub struct FileConfig {
     /// Puerto cuando se escucha en la IP de Tailscale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// Proveedores de IA compatibles con la API de OpenAI.
+    #[serde(default, skip_serializing_if = "AiConfig::is_empty")]
+    pub ai: AiConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiConfig {
+    #[serde(default)]
+    pub providers: Vec<ProviderConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+}
+
+impl AiConfig {
+    fn is_empty(&self) -> bool {
+        self.providers.is_empty() && self.default_provider.is_none() && self.system_prompt.is_none()
+    }
+
+    pub fn provider(&self, id: &str) -> Option<&ProviderConfig> {
+        self.providers.iter().find(|p| p.id == id)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderConfig {
+    pub id: String,
+    pub name: String,
+    /// Base de la API: se le agrega `/chat/completions` y `/models`.
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// Alternativa a `apiKey`: nombre de una variable de entorno del worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// Headers extra (por ejemplo `HTTP-Referer` para OpenRouter).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+}
+
+impl ProviderConfig {
+    pub fn api_key(&self) -> Option<String> {
+        self.api_key_env
+            .as_deref()
+            .and_then(|var| std::env::var(var).ok())
+            .or_else(|| self.api_key.clone())
+            .filter(|k| !k.trim().is_empty())
+    }
+
+    pub fn info(&self) -> AiProviderInfo {
+        AiProviderInfo {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            base_url: self.base_url.clone(),
+            has_api_key: self.api_key().is_some(),
+            api_key_env: self.api_key_env.clone(),
+            default_model: self.default_model.clone(),
+        }
+    }
 }
 
 impl FileConfig {
@@ -67,8 +134,12 @@ pub fn save(cfg: &FileConfig) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    // Puede contener claves de API: sólo legible por el usuario.
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(cfg)?)?;
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    file.write_all(&serde_json::to_vec_pretty(cfg)?)?;
+    file.sync_all()?;
     std::fs::rename(&tmp, &path)?;
     Ok(())
 }

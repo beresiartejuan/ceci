@@ -1,4 +1,24 @@
 {
   "githubRoot": "/home/usuario/github",
-  "port": 7878
+  "port": 7878,
+  "ai": {
+    "defaultProvider": "openrouter",
+    "systemPrompt": "Respondé en español, de forma concisa.",
+    "providers": [
+      {
+        "id": "openrouter",
+        "name": "OpenRouter",
+        "baseUrl": "https://openrouter.ai/api/v1",
+        "apiKeyEnv": "OPENROUTER_API_KEY",
+        "defaultModel": "openai/gpt-4o-mini",
+        "headers": { "X-Title": "ceci" }
+      },
+      {
+        "id": "ollama",
+        "name": "Ollama",
+        "baseUrl": "http://localhost:11434/v1",
+        "defaultModel": "qwen3:4b"
+      }
+    ]
+  }
 }

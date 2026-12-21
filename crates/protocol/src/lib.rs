@@ -165,6 +165,198 @@ pub enum WorkerEvent {
     ConfigChanged,
 }
 
+// ---------------------------------------------------------------- búsqueda de archivos
+
+/// Carpetas donde el worker permite buscar (y cualquier subcarpeta de ellas).
+pub const SEARCH_ROOTS: [&str; 4] = ["/home", "/mnt", "/opt", "/media"];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileKind {
+    #[default]
+    Any,
+    File,
+    Dir,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSearchRequest {
+    /// Palabras (todas deben aparecer en el nombre, sin importar mayúsculas)
+    /// o un glob si contiene `*`, `?` o `[`, por ejemplo `*.pdf`.
+    pub query: String,
+    /// Carpetas donde buscar; vacío = todas las de `SEARCH_ROOTS`.
+    #[serde(default)]
+    pub roots: Vec<String>,
+    #[serde(default)]
+    pub kind: FileKind,
+    #[serde(default)]
+    pub include_hidden: bool,
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEntry {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size_bytes: Option<u64>,
+    /// Segundos desde epoch.
+    pub modified: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSearchResponse {
+    pub entries: Vec<FileEntry>,
+    /// Se alcanzó el límite de resultados.
+    pub truncated: bool,
+    /// Se cortó por tiempo.
+    pub timed_out: bool,
+    /// Entradas recorridas.
+    pub scanned: u64,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchRootsInfo {
+    /// Raíces permitidas que existen en el worker.
+    pub roots: Vec<String>,
+    pub ignored_dirs: Vec<String>,
+}
+
+// ---------------------------------------------------------------- IA (APIs estilo OpenAI)
+
+/// Proveedor tal como lo ve el cliente: la clave nunca sale del worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiProviderInfo {
+    pub id: String,
+    pub name: String,
+    /// Base de la API, por ejemplo `https://openrouter.ai/api/v1`.
+    pub base_url: String,
+    pub has_api_key: bool,
+    /// Si la clave sale de una variable de entorno del worker.
+    pub api_key_env: Option<String>,
+    pub default_model: Option<String>,
+}
+
+/// Alta o edición de un proveedor desde el cliente.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiProviderInput {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    /// `None` = no tocar la clave guardada; `Some("")` = borrarla.
+    pub api_key: Option<String>,
+    pub default_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSettings {
+    pub providers: Vec<AiProviderInfo>,
+    pub default_provider: Option<String>,
+    pub system_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiDefaults {
+    pub default_provider: Option<String>,
+    pub system_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatRole {
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub content: String,
+    /// Razonamiento que algunos modelos exponen (OpenRouter, DeepSeek…).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// La respuesta se cortó (cancelada o error a mitad de camino).
+    #[serde(default)]
+    pub incomplete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Conversation {
+    pub id: String,
+    pub title: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    /// Si falta se usa el `system_prompt` global.
+    pub system_prompt: Option<String>,
+    pub messages: Vec<ChatMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationSummary {
+    pub id: String,
+    pub title: String,
+    pub updated_at: u64,
+    pub message_count: usize,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewConversation {
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationUpdate {
+    pub title: Option<String>,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    pub system_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendMessage {
+    pub content: String,
+    pub provider_id: String,
+    pub model: String,
+    pub temperature: Option<f32>,
+}
+
+/// Eventos del stream de una respuesta (SSE desde el worker).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ChatStreamEvent {
+    Delta { content: String },
+    Reasoning { content: String },
+    Done { message: ChatMessage },
+    Error { error: String },
+}
+
 // ---------------------------------------------------------------- errores
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

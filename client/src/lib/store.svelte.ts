@@ -5,7 +5,7 @@ import { api } from "./api";
 import { errorMessage } from "./format";
 import type { Job, LocalRepo, RemoteRepo, Settings, WorkerEvent, WorkerStatus } from "./types";
 
-export type View = "local" | "github" | "settings";
+export type View = "local" | "github" | "files" | "chat" | "settings";
 
 interface Toast {
   id: number;
