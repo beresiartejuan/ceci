@@ -1,0 +1,225 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { app, type View } from "$lib/store.svelte";
+  import Icon from "$lib/Icon.svelte";
+  import LocalRepos from "$lib/LocalRepos.svelte";
+  import RemoteRepos from "$lib/RemoteRepos.svelte";
+  import SettingsView from "$lib/SettingsView.svelte";
+  import JobsPanel from "$lib/JobsPanel.svelte";
+
+  onMount(() => {
+    app.init();
+  });
+
+  const nav: { id: View; label: string; icon: string }[] = [
+    { id: "local", label: "Repos locales", icon: "folder" },
+    { id: "github", label: "GitHub", icon: "github" },
+    { id: "settings", label: "Ajustes", icon: "settings" },
+  ];
+
+  let host = $derived(app.settings?.workerUrl?.replace(/^https?:\/\//, "") ?? "sin configurar");
+</script>
+
+<div class="shell">
+  <aside>
+    <div class="brand">
+      <div class="logo">c</div>
+      <span>ceci</span>
+    </div>
+
+    <nav>
+      {#each nav as item}
+        <button class={{ active: app.view === item.id }} onclick={() => (app.view = item.id)}>
+          <Icon name={item.icon} />
+          {item.label}
+          {#if item.id === "local" && app.repos.length}<span class="count">{app.repos.length}</span>{/if}
+        </button>
+      {/each}
+    </nav>
+
+    <div class="worker card">
+      <div class="conn">
+        <span class={["dot", { on: app.connected, off: app.connected === false }]}></span>
+        <strong>{app.status?.hostname ?? "worker"}</strong>
+      </div>
+      <div class="faint mono small" title={app.settings?.workerUrl}>{host}</div>
+      <div class="small">
+        {#if !app.settings?.workerUrl}
+          <span class="warn">Configurá el worker en Ajustes</span>
+        {:else if app.connected === null}
+          <span class="faint">Conectando…</span>
+        {:else if !app.connected}
+          <span class="err">Sin conexión</span>
+        {:else if app.status?.gh.loggedIn}
+          <span class="dim"><Icon name="github" size={12} /> {app.status.gh.account}</span>
+        {:else}
+          <span class="warn">GitHub sin configurar</span>
+        {/if}
+      </div>
+    </div>
+  </aside>
+
+  <main>
+    {#if !app.settings?.workerUrl && app.view !== "settings"}
+      <div class="banner">
+        <Icon name="alert" size={15} />
+        Todavía no configuraste la dirección del worker.
+        <button class="btn sm" onclick={() => (app.view = "settings")}>Ir a ajustes</button>
+      </div>
+    {:else if app.connected === false && app.view !== "settings"}
+      <div class="banner">
+        <Icon name="alert" size={15} />
+        No se puede conectar con el worker en <span class="mono">{app.settings?.workerUrl}</span>. Verificá que
+        <span class="mono">ceci-worker</span> esté corriendo y que Tailscale esté conectado. Reintentando…
+      </div>
+    {/if}
+    {#if app.view === "local"}
+      <LocalRepos />
+    {:else if app.view === "github"}
+      <RemoteRepos />
+    {:else}
+      <SettingsView />
+    {/if}
+  </main>
+</div>
+
+<JobsPanel />
+
+<style>
+  .shell {
+    display: grid;
+    grid-template-columns: 232px 1fr;
+    height: 100vh;
+  }
+  aside {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    padding: 18px 14px;
+    border-right: 1px solid var(--border);
+    background: var(--bg-elev);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 6px;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .logo {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    background: linear-gradient(135deg, var(--accent), #3b82f6);
+    color: #06140f;
+    font-weight: 800;
+  }
+  nav {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  nav button {
+    all: unset;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    color: var(--text-dim);
+    cursor: pointer;
+    font-weight: 500;
+  }
+  nav button:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+  nav button.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .count {
+    margin-left: auto;
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 99px;
+    background: var(--bg-hover);
+    color: var(--text-dim);
+  }
+  .worker {
+    margin-top: auto;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    background: var(--bg);
+  }
+  .conn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--text-faint);
+  }
+  .dot.on {
+    background: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .dot.off {
+    background: var(--danger);
+  }
+  .small {
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .small :global(svg) {
+    vertical-align: -2px;
+  }
+  .err {
+    color: var(--danger);
+  }
+  .warn {
+    color: var(--warn);
+  }
+  main {
+    overflow: auto;
+    padding: 26px 32px 90px;
+  }
+  main :global(.page-head) {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 20px;
+  }
+  main :global(.page-head h1) {
+    margin: 0;
+    font-size: 22px;
+    letter-spacing: -0.02em;
+  }
+  main :global(.page-head p) {
+    margin: 4px 0 0;
+  }
+  .banner {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 10px 14px;
+    margin-bottom: 18px;
+    border-radius: var(--radius-sm);
+    background: var(--danger-soft);
+    color: var(--danger);
+    font-size: 13px;
+  }
+</style>

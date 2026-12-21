@@ -1,0 +1,21 @@
+[package]
+name = "ceci-worker"
+version.workspace = true
+edition.workspace = true
+description = "Daemon que corre en la máquina worker y expone una API sobre Tailscale"
+
+[dependencies]
+ceci-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+axum = "0.8"
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+walkdir = "2"
+dirs = "6"
+nix = { version = "0.30", features = ["fs", "hostname"] }
+regex = "1"

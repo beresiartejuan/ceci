@@ -1,0 +1,276 @@
+//! Backend del cliente: habla con el worker por HTTP/SSE (sobre Tailscale)
+//! y expone comandos tipados al frontend Svelte.
+
+use std::path::PathBuf;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use ceci_protocol::*;
+use futures_util::StreamExt;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+/// Configuración del cliente, fuera del repo:
+/// `$CECI_CONFIG_DIR/client.json` (por defecto `~/.config/ceci/client.json`).
+/// `CECI_WORKER_URL` tiene prioridad sobre el archivo.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    /// Por ejemplo `http://mi-worker:7878` (nombre MagicDNS de Tailscale).
+    #[serde(default)]
+    worker_url: Option<String>,
+}
+
+fn config_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("CECI_CONFIG_DIR") {
+        return PathBuf::from(dir);
+    }
+    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("ceci")
+}
+
+fn load_settings(path: &std::path::Path) -> Settings {
+    let mut settings: Settings = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    if let Ok(url) = std::env::var("CECI_WORKER_URL") {
+        settings.worker_url = Some(url);
+    }
+    settings.worker_url = settings.worker_url.map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
+    settings
+}
+
+struct AppState {
+    http: reqwest::Client,
+    /// Cliente sin timeout total, para el stream SSE.
+    stream_http: reqwest::Client,
+    settings: RwLock<Settings>,
+    settings_path: PathBuf,
+    /// Se incrementa al cambiar la URL para cortar el loop SSE anterior.
+    sse_generation: AtomicU64,
+}
+
+type CmdResult<T> = Result<T, String>;
+
+impl AppState {
+    fn url(&self, path: &str) -> CmdResult<String> {
+        let settings = self.settings.read().unwrap();
+        let base = settings.worker_url.as_deref().ok_or("todavía no configuraste la dirección del worker")?;
+        Ok(format!("{base}/api{path}"))
+    }
+
+    async fn send<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder) -> CmdResult<T> {
+        let res = req.send().await.map_err(|e| {
+            if e.is_connect() || e.is_timeout() {
+                "no se pudo conectar con el worker (¿está corriendo y Tailscale conectado?)".to_string()
+            } else {
+                e.to_string()
+            }
+        })?;
+        let status = res.status();
+        if !status.is_success() {
+            let text = res.text().await.unwrap_or_default();
+            return Err(serde_json::from_str::<ApiError>(&text).map(|e| e.error).unwrap_or_else(|_| format!("{status}: {text}")));
+        }
+        if status == reqwest::StatusCode::NO_CONTENT {
+            return serde_json::from_str("null").map_err(|e| e.to_string());
+        }
+        res.json::<T>().await.map_err(|e| format!("respuesta inválida del worker: {e}"))
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> CmdResult<T> {
+        self.send(self.http.get(self.url(path)?)).await
+    }
+
+    async fn post<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> CmdResult<T> {
+        self.send(self.http.post(self.url(path)?).json(body)).await
+    }
+}
+
+// ---------------------------------------------------------------- comandos
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> Settings {
+    state.settings.read().unwrap().clone()
+}
+
+#[tauri::command]
+fn set_worker_url(app: AppHandle, state: State<'_, AppState>, url: String) -> CmdResult<Settings> {
+    let url = url.trim().trim_end_matches('/').to_string();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("la URL tiene que empezar con http:// o https://".into());
+    }
+    let settings = Settings { worker_url: Some(url) };
+    if let Some(dir) = state.settings_path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&state.settings_path, serde_json::to_vec_pretty(&settings).unwrap()).map_err(|e| e.to_string())?;
+    *state.settings.write().unwrap() = settings.clone();
+    start_event_loop(app);
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn worker_status(state: State<'_, AppState>) -> CmdResult<WorkerStatus> {
+    state.get("/status").await
+}
+
+#[tauri::command]
+async fn set_github_root(state: State<'_, AppState>, path: String) -> CmdResult<WorkerConfig> {
+    let body = WorkerConfig { github_root: Some(path) };
+    state.send(state.http.put(state.url("/config")?).json(&body)).await
+}
+
+#[tauri::command]
+async fn list_repos(state: State<'_, AppState>) -> CmdResult<Vec<LocalRepo>> {
+    state.get("/repos").await
+}
+
+#[tauri::command]
+async fn list_owners(state: State<'_, AppState>) -> CmdResult<Vec<String>> {
+    state.get("/github/owners").await
+}
+
+#[tauri::command]
+async fn list_remote_repos(state: State<'_, AppState>, owner: Option<String>) -> CmdResult<Vec<RemoteRepo>> {
+    let mut req = state.http.get(state.url("/github/repos")?);
+    if let Some(o) = owner {
+        req = req.query(&[("owner", o)]);
+    }
+    state.send(req).await
+}
+
+#[tauri::command]
+async fn clone_repo(state: State<'_, AppState>, owner: String, name: String) -> CmdResult<Job> {
+    state.post("/repos/clone", &RepoRef { owner, name }).await
+}
+
+#[tauri::command]
+async fn pull_repo(state: State<'_, AppState>, owner: String, name: String) -> CmdResult<Job> {
+    state.post(&format!("/repos/{owner}/{name}/pull"), &()).await
+}
+
+#[tauri::command]
+async fn delete_repo(state: State<'_, AppState>, owner: String, name: String) -> CmdResult<()> {
+    state.send(state.http.delete(state.url(&format!("/repos/{owner}/{name}"))?)).await
+}
+
+#[tauri::command]
+async fn gh_login_device(state: State<'_, AppState>) -> CmdResult<Job> {
+    state.post("/github/login/device", &()).await
+}
+
+#[tauri::command]
+async fn gh_login_token(state: State<'_, AppState>, token: String) -> CmdResult<()> {
+    state.post("/github/login/token", &TokenLogin { token }).await
+}
+
+#[tauri::command]
+async fn gh_logout(state: State<'_, AppState>) -> CmdResult<()> {
+    state.post("/github/logout", &()).await
+}
+
+#[tauri::command]
+async fn list_jobs(state: State<'_, AppState>) -> CmdResult<Vec<Job>> {
+    state.get("/jobs").await
+}
+
+// ---------------------------------------------------------------- eventos
+
+#[derive(Clone, Serialize)]
+struct ConnectionEvent {
+    connected: bool,
+}
+
+/// Mantiene una conexión SSE con el worker y reenvía cada evento al
+/// frontend como `worker-event`. Reconecta sola si se corta.
+fn start_event_loop(app: AppHandle) {
+    let generation = app.state::<AppState>().sse_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let alive = || state.sse_generation.load(Ordering::SeqCst) == generation;
+        while alive() {
+            let Ok(url) = state.url("/events") else {
+                // Sin worker configurado: no hay nada a qué conectarse.
+                let _ = app.emit("connection", ConnectionEvent { connected: false });
+                return;
+            };
+            match state.stream_http.get(url).send().await {
+                Ok(res) if res.status().is_success() => {
+                    let _ = app.emit("connection", ConnectionEvent { connected: true });
+                    let mut stream = res.bytes_stream();
+                    let mut buf = String::new();
+                    while let Some(Ok(chunk)) = stream.next().await {
+                        if !alive() {
+                            return;
+                        }
+                        buf.push_str(&String::from_utf8_lossy(&chunk));
+                        while let Some(end) = buf.find("\n\n") {
+                            let block: String = buf.drain(..end + 2).collect();
+                            let data: String = block
+                                .lines()
+                                .filter_map(|l| l.strip_prefix("data:"))
+                                .map(str::trim_start)
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            if let Ok(ev) = serde_json::from_str::<WorkerEvent>(&data) {
+                                let _ = app.emit("worker-event", ev);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !alive() {
+                return;
+            }
+            let _ = app.emit("connection", ConnectionEvent { connected: false });
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    });
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let settings_path = config_dir().join("client.json");
+            let settings = load_settings(&settings_path);
+            app.manage(AppState {
+                http: reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(5))
+                    .timeout(Duration::from_secs(120))
+                    .build()?,
+                stream_http: reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(5))
+                    .read_timeout(Duration::from_secs(45)) // el worker manda keep-alive cada 15s
+                    .build()?,
+                settings: RwLock::new(settings),
+                settings_path,
+                sse_generation: AtomicU64::new(0),
+            });
+            start_event_loop(app.handle().clone());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_settings,
+            set_worker_url,
+            worker_status,
+            set_github_root,
+            list_repos,
+            list_owners,
+            list_remote_repos,
+            clone_repo,
+            pull_repo,
+            delete_repo,
+            gh_login_device,
+            gh_login_token,
+            gh_logout,
+            list_jobs,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error al iniciar la aplicación");
+}

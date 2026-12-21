@@ -1,0 +1,8 @@
+[package]
+name = "ceci-protocol"
+version.workspace = true
+edition.workspace = true
+description = "Tipos compartidos entre el worker y el cliente de ceci"
+
+[dependencies]
+serde.workspace = true

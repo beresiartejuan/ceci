@@ -1,0 +1,11 @@
+/target
+node_modules
+/client/build
+/client/.svelte-kit
+/client/src-tauri/gen/schemas
+
+# Configuración local: vive en ~/.config/ceci, nunca en el repo
+*.env
+!*.env.example
+/config/*.json
+!/config/*.example.json
