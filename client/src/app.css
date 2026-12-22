@@ -1,33 +1,39 @@
 :root {
-  /* Tema claro monocromático de alto contraste: blanco roto, casi negro y
-     un único acento azul marino. Ningún color es blanco o negro puro. */
-  --bg: #f6f6f4;
-  --bg-elev: #fcfcfa;
-  --bg-hover: #ececea;
-  --bg-input: #fcfcfa;
-  --border: #dadad6;
-  --border-strong: #b4b4af;
-  --text: #121212;
-  --text-dim: #3a3a3a;
-  --text-faint: #686866;
-  --on-accent: #f6f6f4;
-  --accent: #1c2e57;
-  --accent-strong: #121f3d;
-  --accent-soft: rgba(28, 46, 87, 0.08);
-  --accent-ring: rgba(28, 46, 87, 0.22);
-  --warn: #8a5300;
-  --warn-soft: rgba(138, 83, 0, 0.09);
-  --danger: #a1161c;
-  --danger-soft: rgba(161, 22, 28, 0.08);
-  --info: #1c2e57;
-  --info-soft: rgba(28, 46, 87, 0.08);
-  --overlay: rgba(18, 18, 18, 0.38);
+  /* Tema oscuro monocromático de alto contraste: gris casi negro, texto
+     blanco roto y acento azul marino. Ningún color es blanco o negro puro.
+     El azul marino puro casi no se lee sobre fondo oscuro, así que hay dos
+     tonos: `--accent-fill` (fondos de botones, logo) y `--accent` (texto,
+     íconos, bordes y foco). */
+  --bg: #121314;
+  --bg-elev: #191a1c;
+  --bg-hover: #242528;
+  --bg-input: #151618;
+  --border: #2c2d30;
+  --border-strong: #46484c;
+  --text: #ededeb;
+  --text-dim: #c3c3c0;
+  --text-faint: #8f908d;
+  --on-accent: #f0f0ee;
+  --accent: #9db3e6;
+  --accent-strong: #b9c9ef;
+  --accent-soft: rgba(157, 179, 230, 0.12);
+  --accent-ring: rgba(157, 179, 230, 0.35);
+  --accent-fill: #2b4479;
+  --accent-fill-hover: #35528f;
+  --warn: #e3b25c;
+  --warn-soft: rgba(227, 178, 92, 0.12);
+  --danger: #f08a8a;
+  --danger-soft: rgba(240, 138, 138, 0.12);
+  --danger-fill: #9e2a2f;
+  --info: #9db3e6;
+  --info-soft: rgba(157, 179, 230, 0.12);
+  --overlay: rgba(8, 8, 9, 0.62);
   --radius: 8px;
   --radius-sm: 5px;
-  --shadow: 0 10px 28px rgba(18, 18, 18, 0.1);
+  --shadow: 0 12px 32px rgba(6, 6, 7, 0.5);
   --mono: "JetBrains Mono", "Fira Code", ui-monospace, "SFMono-Regular", Menlo, monospace;
 
-  color-scheme: light;
+  color-scheme: dark;
   /* Checkboxes, radios y sliders nativos en azul marino. */
   accent-color: var(--accent);
   font-family: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -104,13 +110,14 @@ select {
   color: var(--text-faint);
 }
 .btn.primary {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--accent-fill);
+  border-color: var(--accent-fill);
   color: var(--on-accent);
   font-weight: 600;
 }
 .btn.primary:hover:not(:disabled) {
-  background: var(--accent-strong);
+  background: var(--accent-fill-hover);
+  border-color: var(--accent);
 }
 .btn.danger {
   color: var(--danger);
@@ -120,8 +127,8 @@ select {
   border-color: var(--danger);
 }
 .btn.solid-danger {
-  background: var(--danger);
-  border-color: var(--danger);
+  background: var(--danger-fill);
+  border-color: var(--danger-fill);
   color: var(--on-accent);
   font-weight: 600;
 }
@@ -166,7 +173,7 @@ select {
   appearance: none;
   padding-right: 30px;
   background-color: var(--bg-input);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%233a3a3a' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23c3c3c0' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 10px center;
   cursor: pointer;

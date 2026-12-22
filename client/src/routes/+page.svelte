@@ -141,7 +141,7 @@
     border-radius: 8px;
     display: grid;
     place-items: center;
-    background: var(--accent);
+    background: var(--accent-fill);
     color: var(--on-accent);
     font-weight: 800;
   }
