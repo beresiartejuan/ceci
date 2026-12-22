@@ -25,8 +25,7 @@ pub fn resolve_cwd(requested: Option<&str>, default: Option<&str>) -> Result<Pat
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let raw = requested.or(default).map(str::trim).filter(|s| !s.is_empty());
     let path = match raw {
-        None => home,
-        Some(r) if r == "~" => home,
+        None | Some("~") => home,
         Some(r) => match r.strip_prefix("~/") {
             Some(rest) => home.join(rest),
             None => PathBuf::from(r),
@@ -72,7 +71,8 @@ fn trim_output(raw: &[u8], dropped: bool) -> (String, bool) {
     }
     let half = MAX_OUTPUT / 2;
     let head_end = text.char_indices().map(|(i, _)| i).take_while(|&i| i <= half).last().unwrap_or(0);
-    let tail_start = text.char_indices().map(|(i, _)| i).find(|&i| i >= text.len().saturating_sub(half)).unwrap_or(text.len());
+    let tail_start =
+        text.char_indices().map(|(i, _)| i).find(|&i| i >= text.len().saturating_sub(half)).unwrap_or(text.len());
     let omitted = tail_start.saturating_sub(head_end);
     (format!("{}\n\n[… {omitted} bytes omitidos …]\n\n{}", &text[..head_end], &text[tail_start..]), true)
 }
@@ -110,10 +110,8 @@ pub async fn run(command: &str, cwd: &Path, timeout: Duration, cancel: impl Futu
     };
     let pgid = child.id().map(|id| Pid::from_raw(id as i32));
     let buf = Arc::new(Mutex::new(Capture::default()));
-    let readers = [
-        child.stdout.take().map(|s| pump(s, buf.clone())),
-        child.stderr.take().map(|s| pump(s, buf.clone())),
-    ];
+    let readers =
+        [child.stdout.take().map(|s| pump(s, buf.clone())), child.stderr.take().map(|s| pump(s, buf.clone()))];
 
     let kill_group = || {
         if let Some(pg) = pgid {
@@ -172,7 +170,9 @@ mod tests {
 
     #[tokio::test]
     async fn runs_and_captures_both_streams() {
-        let r = run("echo hola; echo error >&2; exit 3", Path::new("/tmp"), Duration::from_secs(5), std::future::pending()).await;
+        let r =
+            run("echo hola; echo error >&2; exit 3", Path::new("/tmp"), Duration::from_secs(5), std::future::pending())
+                .await;
         assert_eq!(r.exit_code, Some(3));
         assert!(r.output.contains("hola") && r.output.contains("error"));
         assert!(!r.timed_out);
@@ -181,14 +181,17 @@ mod tests {
     #[tokio::test]
     async fn timeout_kills_the_whole_group() {
         let start = Instant::now();
-        let r = run("sleep 30 & sleep 30; wait", Path::new("/tmp"), Duration::from_millis(300), std::future::pending()).await;
+        let r = run("sleep 30 & sleep 30; wait", Path::new("/tmp"), Duration::from_millis(300), std::future::pending())
+            .await;
         assert!(r.timed_out);
         assert!(start.elapsed() < Duration::from_secs(5), "no debería esperar a los hijos");
     }
 
     #[tokio::test]
     async fn cancel_stops_the_command() {
-        let r = run("sleep 30", Path::new("/tmp"), Duration::from_secs(60), tokio::time::sleep(Duration::from_millis(200))).await;
+        let r =
+            run("sleep 30", Path::new("/tmp"), Duration::from_secs(60), tokio::time::sleep(Duration::from_millis(200)))
+                .await;
         assert!(r.cancelled);
     }
 

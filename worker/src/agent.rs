@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use ceci_protocol::{
-    AgentProfile, ChatMessage, ContextInfo, Conversation, MemoryHit, MemorySettings, MemorySource, ChatRole, ChatStreamEvent, CommandResult, DecisionBy, ToolCallRecord, ToolDecision, ToolSettings,
-    DEFAULT_AGENT_NAME,
+    AgentProfile, ChatMessage, ChatRole, ChatStreamEvent, CommandResult, ContextInfo, Conversation, DEFAULT_AGENT_NAME,
+    DecisionBy, MemoryHit, MemorySettings, MemorySource, ToolCallRecord, ToolDecision, ToolSettings,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
@@ -120,20 +120,35 @@ fn persist(turn: &mut Turn, message: &ChatMessage) {
     save(&turn.conv);
 }
 
-/// Definiciones de herramientas de esta respuesta.
-fn tool_defs(turn: &Turn) -> Option<Value> {
+/// Respuesta del asistente firmada con el proveedor y modelo del turno.
+fn assistant(turn: &Turn, content: String) -> ChatMessage {
+    ChatMessage {
+        provider_id: Some(turn.provider.id.clone()),
+        model: Some(turn.model.clone()),
+        ..ChatMessage::new(ChatRole::Assistant, content, chats::now())
+    }
+}
+
+/// Definiciones de herramientas (formato OpenAI) según lo habilitado.
+/// `None` si no hay ninguna: algunos proveedores rechazan `tools: []`.
+pub fn tool_defs(commands: bool, memory: bool) -> Option<Value> {
     let mut defs = Vec::new();
-    if turn.tools.is_some() {
+    if commands {
         defs.extend(ai::run_command_tool().as_array().cloned().unwrap_or_default());
     }
-    if turn.memory.is_some() {
+    if memory {
         defs.extend(ai::memory_tools().as_array().cloned().unwrap_or_default());
     }
-    Some(Value::Array(defs)).filter(|d| d.as_array().is_some_and(|a| !a.is_empty()))
+    (!defs.is_empty()).then_some(Value::Array(defs))
 }
 
 /// Tamaño estimado del contexto para `system_prompt` + historial + herramientas.
-pub fn context_info(system_prompt: &str, conv: &Conversation, tools: Option<&Value>, agent: &AgentProfile) -> ContextInfo {
+pub fn context_info(
+    system_prompt: &str,
+    conv: &Conversation,
+    tools: Option<&Value>,
+    agent: &AgentProfile,
+) -> ContextInfo {
     let tokens = context::estimate(&context::build(system_prompt, conv)) + tools.map_or(0, context::estimate_value);
     ContextInfo { tokens, limit: agent.context_limit, compact_at: agent.compact_at }
 }
@@ -146,12 +161,19 @@ async fn prepare(turn: &mut Turn, tools: Option<&Value>, tx: &mpsc::Sender<ChatS
     if info.tokens > turn.agent.compact_at {
         send(tx, ChatStreamEvent::Compacting).await;
         let (http, provider, model) = (turn.http.clone(), turn.provider.clone(), turn.model.clone());
-        match context::compact(&http, &provider, &model, &mut turn.conv, &turn.system_prompt, turn.agent.compact_at).await {
+        match context::compact(&http, &provider, &model, &mut turn.conv, &turn.system_prompt, turn.agent.compact_at)
+            .await
+        {
             Ok(Some(index)) => {
                 save(&turn.conv);
                 let message = turn.conv.messages[index].clone();
                 if let Some(c) = &message.compaction {
-                    tracing::info!("contexto compactado: {} mensajes, ~{} → ~{} tokens", c.messages, c.tokens_before, c.tokens_after);
+                    tracing::info!(
+                        "contexto compactado: {} mensajes, ~{} → ~{} tokens",
+                        c.messages,
+                        c.tokens_before,
+                        c.tokens_after
+                    );
                 }
                 send(tx, ChatStreamEvent::Compacted { index, message }).await;
                 info = context_info(&turn.system_prompt, &turn.conv, tools, &turn.agent);
@@ -243,7 +265,7 @@ async fn auto_recall(turn: &mut Turn, tx: &mpsc::Sender<ChatStreamEvent>) -> Vec
 pub async fn run(mut turn: Turn, tx: mpsc::Sender<ChatStreamEvent>) {
     // Se adjuntan al primer mensaje que se guarde en esta respuesta.
     let mut recalled = auto_recall(&mut turn, &tx).await;
-    let tools = tool_defs(&turn);
+    let tools = tool_defs(turn.tools.is_some(), turn.memory.is_some());
     for _ in 0..MAX_STEPS {
         let messages = prepare(&mut turn, tools.as_ref(), &tx).await;
         let mut step = Step { content: String::new(), reasoning: String::new(), calls: Default::default() };
@@ -259,17 +281,11 @@ pub async fn run(mut turn: Turn, tx: mpsc::Sender<ChatStreamEvent>) {
                 return;
             }
             let message = ChatMessage {
-                role: ChatRole::Assistant,
-                content: step.content,
                 reasoning: Some(step.reasoning).filter(|r| !r.is_empty()),
-                created_at: chats::now(),
-                provider_id: Some(turn.provider.id.clone()),
-                model: Some(turn.model.clone()),
                 incomplete: outcome.is_err(),
                 error: outcome.err().filter(|_| !cancelled).map(|e| format!("{e:#}")),
-                tool_calls: vec![],
                 recalled: std::mem::take(&mut recalled),
-                compaction: None,
+                ..assistant(&turn, step.content)
             };
             persist(&mut turn, &message);
             send(&tx, ChatStreamEvent::Done { message }).await;
@@ -282,17 +298,10 @@ pub async fn run(mut turn: Turn, tx: mpsc::Sender<ChatStreamEvent>) {
             handle_call(&turn, call, &tx).await;
         }
         let message = ChatMessage {
-            role: ChatRole::Assistant,
-            content: step.content,
             reasoning: Some(step.reasoning).filter(|r| !r.is_empty()),
-            created_at: chats::now(),
-            provider_id: Some(turn.provider.id.clone()),
-            model: Some(turn.model.clone()),
-            incomplete: false,
-            error: None,
             tool_calls: calls,
             recalled: std::mem::take(&mut recalled),
-            compaction: None,
+            ..assistant(&turn, step.content)
         };
         persist(&mut turn, &message);
         if !send(&tx, ChatStreamEvent::StepDone { message }).await {
@@ -301,17 +310,10 @@ pub async fn run(mut turn: Turn, tx: mpsc::Sender<ChatStreamEvent>) {
     }
 
     let message = ChatMessage {
-        role: ChatRole::Assistant,
-        content: String::new(),
-        reasoning: None,
-        created_at: chats::now(),
-        provider_id: Some(turn.provider.id.clone()),
-        model: Some(turn.model.clone()),
         incomplete: true,
         error: Some(format!("se alcanzó el límite de {MAX_STEPS} pasos en una sola respuesta")),
-        tool_calls: vec![],
         recalled,
-        compaction: None,
+        ..assistant(&turn, String::new())
     };
     persist(&mut turn, &message);
     send(&tx, ChatStreamEvent::Done { message }).await;
@@ -341,14 +343,15 @@ pub async fn evaluate(
     let mut error = None;
     let mut risk = None;
     // No gastamos una consulta si ya sabemos que hay que preguntar.
-    if settings.trust_level > 0 && rule.is_none() {
-        if let (Some(provider), Some(model)) = (decision_provider, settings.decision_model.as_deref()) {
-            match decisions::assess(http, provider, model, command, cwd, user_request).await {
-                Ok(r) => risk = Some(r),
-                Err(e) => {
-                    tracing::warn!("juez de comandos: {e:#}");
-                    error = Some(format!("{e:#}"));
-                }
+    if settings.trust_level > 0
+        && rule.is_none()
+        && let (Some(provider), Some(model)) = (decision_provider, settings.decision_model.as_deref())
+    {
+        match decisions::assess(http, provider, model, command, cwd, user_request).await {
+            Ok(r) => risk = Some(r),
+            Err(e) => {
+                tracing::warn!("juez de comandos: {e:#}");
+                error = Some(format!("{e:#}"));
             }
         }
     }
@@ -404,15 +407,9 @@ async fn handle_call(turn: &Turn, call: &mut ToolCallRecord, tx: &mpsc::Sender<C
     send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
 
     let cwd_str = cwd.display().to_string();
-    let (verdict, rule, risk, error) = evaluate(
-        &turn.http,
-        settings,
-        turn.decision_provider.as_ref(),
-        command,
-        &cwd_str,
-        Some(&turn.user_request),
-    )
-    .await;
+    let (verdict, rule, risk, error) =
+        evaluate(&turn.http, settings, turn.decision_provider.as_ref(), command, &cwd_str, Some(&turn.user_request))
+            .await;
     let mut reason = verdict.reason;
     if let Some(e) = error {
         reason = format!("{reason} (el juez falló: {e})");
@@ -426,7 +423,8 @@ async fn handle_call(turn: &Turn, call: &mut ToolCallRecord, tx: &mpsc::Sender<C
     });
 
     if !verdict.auto_approve {
-        let approval_id = format!("{}-{}", chats::new_id(), call.id.chars().filter(char::is_ascii_alphanumeric).collect::<String>());
+        let approval_id =
+            format!("{}-{}", chats::new_id(), call.id.chars().filter(char::is_ascii_alphanumeric).collect::<String>());
         let (otx, orx) = oneshot::channel();
         turn.approvals.lock().unwrap().insert(approval_id.clone(), otx);
         send(tx, ChatStreamEvent::ApprovalRequired { approval_id: approval_id.clone(), call: call.clone() }).await;
@@ -468,12 +466,11 @@ async fn handle_call(turn: &Turn, call: &mut ToolCallRecord, tx: &mpsc::Sender<C
         send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
     }
 
-    let timeout = args
-        .get("timeout_secs")
-        .and_then(Value::as_u64)
-        .unwrap_or(settings.timeout_secs)
-        .clamp(1, 600);
-    tracing::info!("ejecutando ({}): {command}", call.decision.as_ref().map_or("?", |d| if d.by == DecisionBy::Auto { "auto" } else { "usuario" }));
+    let timeout = args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(settings.timeout_secs).clamp(1, 600);
+    tracing::info!(
+        "ejecutando ({}): {command}",
+        call.decision.as_ref().map_or("?", |d| if d.by == DecisionBy::Auto { "auto" } else { "usuario" })
+    );
     let result: CommandResult = exec::run(command, &cwd, Duration::from_secs(timeout), tx.closed()).await;
     call.result = Some(result);
     send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
@@ -487,7 +484,8 @@ async fn memory_call(turn: &Turn, call: &mut ToolCallRecord, tx: &mpsc::Sender<C
         return;
     };
     let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-    let arg = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let arg =
+        |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     call.decision = Some(ToolDecision {
         approved: true,
         by: DecisionBy::Auto,
@@ -508,14 +506,18 @@ async fn memory_call(turn: &Turn, call: &mut ToolCallRecord, tx: &mpsc::Sender<C
         "recall" => match arg("query") {
             None => Err(anyhow!("falta la búsqueda (argumento `query`)")),
             Some(q) => {
-                let limit = args.get("limit").and_then(Value::as_u64).map_or(m.settings.recall_k, |l| l as usize).clamp(1, 20);
+                let limit =
+                    args.get("limit").and_then(Value::as_u64).map_or(m.settings.recall_k, |l| l as usize).clamp(1, 20);
                 // Búsqueda explícita: umbral más bajo que el automático.
                 let min = (m.settings.min_score - 0.05).max(0.0);
                 m.store.search(&m.embedder, &q, limit, min).await.map(|hits| {
                     if hits.is_empty() {
                         "No relevant memories found.".to_string()
                     } else {
-                        hits.iter().map(|h| format!("- [{}] ({:.2}) {}", h.id, h.score, h.text)).collect::<Vec<_>>().join("\n")
+                        hits.iter()
+                            .map(|h| format!("- [{}] ({:.2}) {}", h.id, h.score, h.text))
+                            .collect::<Vec<_>>()
+                            .join("\n")
                     }
                 })
             }
@@ -534,6 +536,10 @@ async fn memory_call(turn: &Turn, call: &mut ToolCallRecord, tx: &mpsc::Sender<C
 
 /// Responde una aprobación pendiente. `Err` si no existe (ya respondida o vencida).
 pub fn answer(approvals: &Approvals, id: &str, approve: bool) -> anyhow::Result<()> {
-    let sender = approvals.lock().unwrap().remove(id).ok_or_else(|| anyhow!("no hay ninguna aprobación pendiente con ese id"))?;
+    let sender = approvals
+        .lock()
+        .unwrap()
+        .remove(id)
+        .ok_or_else(|| anyhow!("no hay ninguna aprobación pendiente con ese id"))?;
     sender.send(approve).map_err(|_| anyhow!("la respuesta ya no está esperando"))
 }

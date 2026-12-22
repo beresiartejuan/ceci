@@ -12,7 +12,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use ceci_protocol::{AgentProfile, AiProviderInfo, MemorySettings, DEFAULT_PORT, ToolSettings, WorkerConfig};
+use ceci_protocol::{AgentProfile, AiProviderInfo, DEFAULT_PORT, MemorySettings, ToolSettings, WorkerConfig};
 use serde::{Deserialize, Serialize};
 
 /// Archivo completo del worker. `WorkerConfig` (lo que el cliente puede
@@ -130,26 +130,31 @@ pub fn config_path() -> PathBuf {
     config_dir().join("worker.json")
 }
 
-pub fn load() -> FileConfig {
+/// Lee la config. Si el archivo no existe se usan valores por defecto; si
+/// existe pero es inválido es un error: arrancar con valores por defecto
+/// haría que el próximo guardado pise la config (y las claves) del usuario.
+pub fn load() -> Result<FileConfig> {
     let path = config_path();
     match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            let mut cfg: FileConfig = serde_json::from_str(&text).unwrap_or_else(|e| {
-                tracing::warn!("config inválida en {}: {e}; uso valores por defecto", path.display());
-                FileConfig::default()
-            });
-            if let Some(old) = cfg.ai.system_prompt.take().filter(|s| !s.trim().is_empty()) {
-                if cfg.ai.agent.profile.trim().is_empty() {
-                    cfg.ai.agent.profile = old;
-                }
-            }
-            cfg
-        }
-        Err(_) => {
+        Ok(text) => parse(&text).with_context(|| format!("config inválida en {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::info!("sin config en {}; uso valores por defecto", path.display());
-            FileConfig::default()
+            Ok(FileConfig::default())
         }
+        Err(e) => Err(e).with_context(|| format!("no se pudo leer {}", path.display())),
     }
+}
+
+/// Interpreta el JSON de la config y migra campos de versiones viejas.
+fn parse(text: &str) -> Result<FileConfig> {
+    let mut cfg: FileConfig = serde_json::from_str(text)?;
+    // `ai.systemPrompt` (instrucciones globales) pasó a ser el perfil del agente.
+    if let Some(old) = cfg.ai.system_prompt.take().filter(|s| !s.trim().is_empty())
+        && cfg.ai.agent.profile.trim().is_empty()
+    {
+        cfg.ai.agent.profile = old;
+    }
+    Ok(cfg)
 }
 
 pub fn save(cfg: &FileConfig) -> Result<()> {
@@ -186,7 +191,37 @@ pub fn normalize_root(raw: &str) -> Result<PathBuf> {
     if path == Path::new("/") {
         bail!("no se puede usar / como carpeta de repos");
     }
-    std::fs::create_dir_all(&path)
-        .with_context(|| format!("no se pudo crear {}", path.display()))?;
+    std::fs::create_dir_all(&path).with_context(|| format!("no se pudo crear {}", path.display()))?;
     Ok(path.canonicalize()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_system_prompt_becomes_the_agent_profile() {
+        let cfg = parse(r#"{"githubRoot": "/x", "ai": {"systemPrompt": "Sé breve."}}"#).unwrap();
+        assert_eq!(cfg.ai.agent.profile, "Sé breve.");
+        assert_eq!(cfg.ai.agent.context_limit, ceci_protocol::DEFAULT_CONTEXT_LIMIT);
+        // El campo viejo no se vuelve a escribir.
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("systemPrompt"));
+    }
+
+    #[test]
+    fn an_existing_profile_wins_over_the_old_prompt() {
+        let cfg = parse(r#"{"ai": {"systemPrompt": "viejo", "agent": {"profile": "nuevo"}}}"#).unwrap();
+        assert_eq!(cfg.ai.agent.profile, "nuevo");
+    }
+
+    #[test]
+    fn invalid_json_is_an_error() {
+        assert!(parse("{ roto").is_err());
+    }
+
+    #[test]
+    fn empty_ai_section_is_not_written() {
+        let json = serde_json::to_string(&FileConfig::default()).unwrap();
+        assert!(!json.contains("\"ai\""));
+    }
 }

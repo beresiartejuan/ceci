@@ -50,7 +50,9 @@ impl Jobs {
         self.inner.lock().unwrap().jobs.values().any(|j| {
             j.state == JobState::Running
                 && match &j.kind {
-                    JobKind::Clone { owner: o, name: n } | JobKind::Pull { owner: o, name: n } => o == owner && n == name,
+                    JobKind::Clone { owner: o, name: n } | JobKind::Pull { owner: o, name: n } => {
+                        o == owner && n == name
+                    }
                     JobKind::Login => false,
                 }
         })
@@ -109,11 +111,12 @@ impl Jobs {
         // Las líneas de progreso de git ("Receiving objects:  42% ...") se
         // reescriben en el lugar en vez de acumularse.
         let prefix = line.split(':').next().unwrap_or("");
-        if let Some(last) = job.log.last_mut() {
-            if PERCENT_RE.is_match(line) && last.split(':').next() == Some(prefix) {
-                *last = line.to_string();
-                return;
-            }
+        if let Some(last) = job.log.last_mut()
+            && PERCENT_RE.is_match(line)
+            && last.split(':').next() == Some(prefix)
+        {
+            *last = line.to_string();
+            return;
         }
         job.log.push(line.to_string());
         if job.log.len() > MAX_LOG_LINES {
@@ -137,19 +140,14 @@ impl Jobs {
 
     /// Lanza un proceso como job, transmitiendo stdout+stderr línea a línea.
     /// `after` corre cuando el proceso termina bien (por ej. avisar cambios).
-    pub fn spawn_process(
-        &self,
-        kind: JobKind,
-        mut cmd: Command,
-        after: impl FnOnce() + Send + 'static,
-    ) -> Result<Job> {
+    pub fn spawn_process(&self, kind: JobKind, mut cmd: Command, after: impl FnOnce() + Send + 'static) -> Result<Job> {
         if kind == JobKind::Login && self.login_running() {
             bail!("ya hay un login en curso");
         }
-        if let JobKind::Clone { owner, name } | JobKind::Pull { owner, name } = &kind {
-            if self.busy(owner, name) {
-                bail!("ya hay una operación en curso sobre {owner}/{name}");
-            }
+        if let JobKind::Clone { owner, name } | JobKind::Pull { owner, name } = &kind
+            && self.busy(owner, name)
+        {
+            bail!("ya hay una operación en curso sobre {owner}/{name}");
         }
         let is_login = kind == JobKind::Login;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -172,7 +170,8 @@ impl Jobs {
             }
 
             let mut last_emit = Instant::now() - BROADCAST_EVERY;
-            let timeout = tokio::time::sleep(if is_login { Duration::from_secs(16 * 60) } else { Duration::from_secs(6 * 3600) });
+            let timeout =
+                tokio::time::sleep(if is_login { Duration::from_secs(16 * 60) } else { Duration::from_secs(6 * 3600) });
             tokio::pin!(timeout);
 
             let status = loop {
@@ -180,15 +179,14 @@ impl Jobs {
                     Some(line) = rx.recv() => {
                         let mut new_code = false;
                         jobs.update(id, |job| {
-                            if is_login && job.device_code.is_none() {
-                                if let Some(c) = DEVICE_CODE_RE.captures(&line) {
+                            if is_login && job.device_code.is_none()
+                                && let Some(c) = DEVICE_CODE_RE.captures(&line) {
                                     job.device_code = Some(DeviceCode {
                                         code: c[1].to_string(),
                                         url: "https://github.com/login/device".into(),
                                     });
                                     new_code = true;
                                 }
-                            }
                             if let (Some(dc), Some(u)) = (job.device_code.as_mut(), URL_RE.find(&line)) {
                                 dc.url = u.as_str().to_string();
                             }

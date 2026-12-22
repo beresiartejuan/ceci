@@ -72,9 +72,8 @@ pub fn resolve_roots(requested: &[String]) -> Result<Vec<PathBuf>> {
     } else {
         let mut out = Vec::new();
         for raw in requested {
-            let path = Path::new(raw.trim())
-                .canonicalize()
-                .map_err(|_| anyhow::anyhow!("la carpeta {raw} no existe"))?;
+            let path =
+                Path::new(raw.trim()).canonicalize().map_err(|_| anyhow::anyhow!("la carpeta {raw} no existe"))?;
             if !allowed.iter().any(|a| path.starts_with(a)) {
                 bail!("{raw} está fuera de las carpetas permitidas ({})", SEARCH_ROOTS.join(", "));
             }

@@ -4,6 +4,7 @@
   import { api } from "./api";
   import { errorMessage } from "./format";
   import Icon from "./Icon.svelte";
+  import SettingsSection from "./SettingsSection.svelte";
   import type { CommandEvaluation, ToolSettings } from "./types";
 
   const LEVELS = [
@@ -108,17 +109,10 @@
   }
 </script>
 
-<section class="card section">
-  <div class="sec-head">
-    <Icon name="terminal" size={18} />
-    <div>
-      <h2>Comandos de la IA</h2>
-      <p class="dim">
-        Permite que la IA ejecute comandos en el worker. Un modelo de decisión evalúa el riesgo de cada comando y, según
-        tu nivel de confianza, lo aprueba solo o te pregunta.
-      </p>
-    </div>
-  </div>
+<SettingsSection icon="terminal" title="Comandos de la IA">
+  {#snippet description()}
+    Permite que la IA ejecute comandos en el worker. Un modelo de decisión evalúa el riesgo de cada comando y, según tu nivel de confianza, lo aprueba solo o te pregunta.
+  {/snippet}
 
   {#if !form}
     <p class="faint">Conectate al worker para configurar los comandos.</p>
@@ -249,33 +243,12 @@
       {/if}
     </div>
   {/if}
-</section>
+</SettingsSection>
 
 <style>
-  .section {
-    padding: 20px;
-  }
-  .sec-head {
-    display: flex;
-    gap: 12px;
-    align-items: flex-start;
-    margin-bottom: 14px;
-  }
-  .sec-head > :global(svg) {
-    margin-top: 3px;
-    color: var(--accent);
-  }
-  h2 {
-    margin: 0;
-    font-size: 15px;
-  }
   h3 {
     margin: 0 0 10px;
     font-size: 14px;
-  }
-  .sec-head p {
-    margin: 2px 0 0;
-    font-size: 13px;
   }
   .small {
     font-size: 12px;

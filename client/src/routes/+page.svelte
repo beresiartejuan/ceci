@@ -7,7 +7,7 @@
   import SettingsView from "$lib/SettingsView.svelte";
   import FileSearch from "$lib/FileSearch.svelte";
   import Chat from "$lib/Chat.svelte";
-  import JobsPanel from "$lib/JobsPanel.svelte";
+  import Toasts from "$lib/Toasts.svelte";
   import { chat } from "$lib/chat.svelte";
   import PowerOffDialog from "$lib/PowerOffDialog.svelte";
 
@@ -110,7 +110,7 @@
   </main>
 </div>
 
-<JobsPanel />
+<Toasts />
 
 <style>
   .shell {
@@ -141,8 +141,8 @@
     border-radius: 8px;
     display: grid;
     place-items: center;
-    background: linear-gradient(135deg, var(--accent), #3b82f6);
-    color: #06140f;
+    background: var(--accent);
+    color: var(--on-accent);
     font-weight: 800;
   }
   nav {
@@ -195,6 +195,7 @@
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .power:hover:not(:disabled) {
     color: var(--danger);

@@ -4,6 +4,7 @@
   import { api } from "./api";
   import { errorMessage } from "./format";
   import Icon from "./Icon.svelte";
+  import SettingsSection from "./SettingsSection.svelte";
   import type { AiProviderInfo, AiSettings } from "./types";
 
   // URLs base de APIs compatibles con OpenAI.
@@ -116,17 +117,10 @@
 
 </script>
 
-<section class="card section">
-  <div class="sec-head">
-    <Icon name="sparkles" size={18} />
-    <div>
-      <h2>IA</h2>
-      <p class="dim">
-        Proveedores compatibles con la API de OpenAI. Se guardan en el <span class="mono">worker.json</span> del worker;
-        las claves nunca vuelven a esta compu.
-      </p>
-    </div>
-  </div>
+<SettingsSection icon="sparkles" title="Proveedores de IA">
+  {#snippet description()}
+    Proveedores compatibles con la API de OpenAI. Se guardan en el <span class="mono">worker.json</span> del worker; las claves nunca vuelven a esta compu.
+  {/snippet}
 
   {#if !app.status}
     <p class="faint">Conectate al worker para configurar la IA.</p>
@@ -227,33 +221,12 @@
     {/if}
 
   {/if}
-</section>
+</SettingsSection>
 
 <style>
-  .section {
-    padding: 20px;
-  }
-  .sec-head {
-    display: flex;
-    gap: 12px;
-    align-items: flex-start;
-    margin-bottom: 14px;
-  }
-  .sec-head > :global(svg) {
-    margin-top: 3px;
-    color: var(--accent);
-  }
-  h2 {
-    margin: 0;
-    font-size: 15px;
-  }
   h3 {
     margin: 0 0 12px;
     font-size: 14px;
-  }
-  .sec-head p {
-    margin: 2px 0 0;
-    font-size: 13px;
   }
   .small {
     font-size: 12px;

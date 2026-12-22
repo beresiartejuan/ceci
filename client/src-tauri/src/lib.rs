@@ -33,14 +33,13 @@ fn config_dir() -> PathBuf {
 }
 
 fn load_settings(path: &std::path::Path) -> Settings {
-    let mut settings: Settings = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
+    let mut settings: Settings =
+        std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     if let Ok(url) = std::env::var("CECI_WORKER_URL") {
         settings.worker_url = Some(url);
     }
-    settings.worker_url = settings.worker_url.map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
+    settings.worker_url =
+        settings.worker_url.map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
     settings
 }
 
@@ -76,7 +75,9 @@ impl AppState {
         let status = res.status();
         if !status.is_success() {
             let text = res.text().await.unwrap_or_default();
-            return Err(serde_json::from_str::<ApiError>(&text).map(|e| e.error).unwrap_or_else(|_| format!("{status}: {text}")));
+            return Err(serde_json::from_str::<ApiError>(&text)
+                .map(|e| e.error)
+                .unwrap_or_else(|_| format!("{status}: {text}")));
         }
         if status == reqwest::StatusCode::NO_CONTENT {
             return serde_json::from_str("null").map_err(|e| e.to_string());
@@ -319,17 +320,22 @@ async fn chat_send(
     if !res.status().is_success() {
         let status = res.status();
         let text = res.text().await.unwrap_or_default();
-        return Err(serde_json::from_str::<ApiError>(&text).map(|e| e.error).unwrap_or_else(|_| format!("{status}: {text}")));
+        return Err(serde_json::from_str::<ApiError>(&text)
+            .map(|e| e.error)
+            .unwrap_or_else(|_| format!("{status}: {text}")));
     }
 
     let rid = request_id.clone();
     let app2 = app.clone();
+    // El lock se toma antes de lanzar la tarea: si termina enseguida, su
+    // `remove` espera a que la entrada exista y no queda una huérfana.
+    let mut streams = state.chat_streams.lock().unwrap();
     let handle = tauri::async_runtime::spawn(async move {
         let emit = |event: ChatStreamEvent| {
             let _ = app2.emit("chat-stream", ChatStreamPayload { request_id: rid.clone(), event });
         };
         let mut stream = res.bytes_stream();
-        let mut buf = String::new();
+        let mut sse = SseBuffer::default();
         let mut finished = false;
         while let Some(chunk) = stream.next().await {
             let chunk = match chunk {
@@ -340,10 +346,7 @@ async fn chat_send(
                     break;
                 }
             };
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(end) = buf.find("\n\n") {
-                let block: String = buf.drain(..end + 2).collect();
-                let data: String = block.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim_start).collect();
+            for data in sse.push(&chunk) {
                 if let Ok(ev) = serde_json::from_str::<ChatStreamEvent>(&data) {
                     finished |= matches!(ev, ChatStreamEvent::Done { .. } | ChatStreamEvent::Error { .. });
                     emit(ev);
@@ -355,7 +358,7 @@ async fn chat_send(
         }
         app2.state::<AppState>().chat_streams.lock().unwrap().remove(&rid);
     });
-    state.chat_streams.lock().unwrap().insert(request_id, handle);
+    streams.insert(request_id, handle);
     Ok(())
 }
 
@@ -371,6 +374,36 @@ fn chat_cancel(state: State<'_, AppState>, request_id: String) {
 #[tauri::command]
 async fn list_jobs(state: State<'_, AppState>) -> CmdResult<Vec<Job>> {
     state.get("/jobs").await
+}
+
+// ---------------------------------------------------------------- SSE
+
+/// Junta los fragmentos de un stream SSE y devuelve el `data` de cada
+/// evento completo. Trabaja con bytes para no romper caracteres UTF-8 que
+/// quedan partidos entre dos fragmentos de red.
+#[derive(Default)]
+struct SseBuffer {
+    buf: Vec<u8>,
+}
+
+impl SseBuffer {
+    fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(chunk);
+        let mut events = Vec::new();
+        while let Some(end) = self.buf.windows(2).position(|w| w == b"\n\n") {
+            let block: Vec<u8> = self.buf.drain(..end + 2).collect();
+            let block = String::from_utf8_lossy(&block);
+            let data: Vec<&str> = block
+                .lines()
+                .filter_map(|l| l.strip_prefix("data:"))
+                .map(|d| d.strip_prefix(' ').unwrap_or(d))
+                .collect();
+            if !data.is_empty() {
+                events.push(data.join("\n"));
+            }
+        }
+        events
+    }
 }
 
 // ---------------------------------------------------------------- eventos
@@ -397,20 +430,12 @@ fn start_event_loop(app: AppHandle) {
                 Ok(res) if res.status().is_success() => {
                     let _ = app.emit("connection", ConnectionEvent { connected: true });
                     let mut stream = res.bytes_stream();
-                    let mut buf = String::new();
+                    let mut sse = SseBuffer::default();
                     while let Some(Ok(chunk)) = stream.next().await {
                         if !alive() {
                             return;
                         }
-                        buf.push_str(&String::from_utf8_lossy(&chunk));
-                        while let Some(end) = buf.find("\n\n") {
-                            let block: String = buf.drain(..end + 2).collect();
-                            let data: String = block
-                                .lines()
-                                .filter_map(|l| l.strip_prefix("data:"))
-                                .map(str::trim_start)
-                                .collect::<Vec<_>>()
-                                .join("\n");
+                        for data in sse.push(&chunk) {
                             if let Ok(ev) = serde_json::from_str::<WorkerEvent>(&data) {
                                 let _ = app.emit("worker-event", ev);
                             }
@@ -495,4 +520,43 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la aplicación");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_waits_for_complete_events() {
+        let mut sse = SseBuffer::default();
+        assert!(sse.push(b"data: {\"a\":").is_empty());
+        assert_eq!(sse.push(b"1}\n\ndata: x\n\n"), vec![r#"{"a":1}"#, "x"]);
+    }
+
+    #[test]
+    fn sse_keeps_utf8_split_across_chunks() {
+        let text = "data: año\n\n".as_bytes();
+        let cut = text.iter().position(|&b| b == 0xC3).unwrap() + 1; // en medio de la ñ
+        let mut sse = SseBuffer::default();
+        assert!(sse.push(&text[..cut]).is_empty());
+        assert_eq!(sse.push(&text[cut..]), vec!["año"]);
+    }
+
+    #[test]
+    fn sse_joins_multiline_data_and_skips_comments() {
+        let mut sse = SseBuffer::default();
+        assert_eq!(sse.push(b": keep-alive\n\ndata: a\ndata: b\n\n"), vec!["a\nb"]);
+    }
+
+    #[test]
+    fn worker_url_is_normalized() {
+        let dir = std::env::temp_dir().join(format!("ceci-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("client.json");
+        std::fs::write(&path, r#"{"workerUrl": "  http://w:1/  "}"#).unwrap();
+        // SAFETY: test de un solo hilo que no lee la variable en paralelo.
+        unsafe { std::env::remove_var("CECI_WORKER_URL") };
+        assert_eq!(load_settings(&path).worker_url.as_deref(), Some("http://w:1"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

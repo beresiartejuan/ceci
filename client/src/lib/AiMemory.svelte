@@ -4,6 +4,7 @@
   import { api } from "./api";
   import { errorMessage, timeAgo } from "./format";
   import Icon from "./Icon.svelte";
+  import SettingsSection from "./SettingsSection.svelte";
   import type { MemoryHit, MemoryItem, MemorySettings } from "./types";
 
   let form = $state<MemorySettings | null>(null);
@@ -119,18 +120,10 @@
   }
 </script>
 
-<section class="card section">
-  <div class="sec-head">
-    <Icon name="brain" size={18} />
-    <div>
-      <h2>Memoria</h2>
-      <p class="dim">
-        Memoria semántica de largo plazo: el agente guarda datos útiles con <span class="mono">remember</span> y antes de
-        cada respuesta recibe los recuerdos más parecidos a tu mensaje. Los embeddings se calculan en el worker (por
-        ejemplo con <span class="mono">embeddinggemma:300m</span> de Ollama) y nada sale de tu red.
-      </p>
-    </div>
-  </div>
+<SettingsSection icon="brain" title="Memoria">
+  {#snippet description()}
+    Memoria semántica de largo plazo: el agente guarda datos útiles con <span class="mono">remember</span> y antes de cada respuesta recibe los recuerdos más parecidos a tu mensaje. Los embeddings se calculan en el worker (por ejemplo con <span class="mono">embeddinggemma:300m</span> de Ollama) y nada sale de tu red.
+  {/snippet}
 
   {#if !form}
     <p class="faint">Conectate al worker para configurar la memoria.</p>
@@ -234,33 +227,12 @@
       {/if}
     </div>
   {/if}
-</section>
+</SettingsSection>
 
 <style>
-  .section {
-    padding: 20px;
-  }
-  .sec-head {
-    display: flex;
-    gap: 12px;
-    align-items: flex-start;
-    margin-bottom: 14px;
-  }
-  .sec-head > :global(svg) {
-    margin-top: 3px;
-    color: var(--accent);
-  }
-  h2 {
-    margin: 0;
-    font-size: 15px;
-  }
   h3 {
     margin: 0;
     font-size: 14px;
-  }
-  .sec-head p {
-    margin: 2px 0 0;
-    font-size: 13px;
   }
   .small {
     font-size: 12px;

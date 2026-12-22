@@ -1,56 +1,41 @@
 :root {
-  --bg: #0d1014;
-  --bg-elev: #141920;
-  --bg-hover: #1b222b;
-  --bg-input: #0f1318;
-  --border: #232b35;
-  --border-strong: #2f3a47;
-  --text: #e6ebf1;
-  --text-dim: #9aa6b4;
-  --text-faint: #66727f;
-  --accent: #4fd1a5;
-  --accent-strong: #2fb487;
-  --accent-soft: rgba(79, 209, 165, 0.12);
-  --warn: #f2b84b;
-  --warn-soft: rgba(242, 184, 75, 0.12);
-  --danger: #f2686b;
-  --danger-soft: rgba(242, 104, 107, 0.12);
-  --info: #6aa8ff;
-  --info-soft: rgba(106, 168, 255, 0.12);
-  --radius: 10px;
-  --radius-sm: 6px;
-  --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  /* Tema claro monocromático de alto contraste: blanco roto, casi negro y
+     un único acento azul marino. Ningún color es blanco o negro puro. */
+  --bg: #f6f6f4;
+  --bg-elev: #fcfcfa;
+  --bg-hover: #ececea;
+  --bg-input: #fcfcfa;
+  --border: #dadad6;
+  --border-strong: #b4b4af;
+  --text: #121212;
+  --text-dim: #3a3a3a;
+  --text-faint: #686866;
+  --on-accent: #f6f6f4;
+  --accent: #1c2e57;
+  --accent-strong: #121f3d;
+  --accent-soft: rgba(28, 46, 87, 0.08);
+  --accent-ring: rgba(28, 46, 87, 0.22);
+  --warn: #8a5300;
+  --warn-soft: rgba(138, 83, 0, 0.09);
+  --danger: #a1161c;
+  --danger-soft: rgba(161, 22, 28, 0.08);
+  --info: #1c2e57;
+  --info-soft: rgba(28, 46, 87, 0.08);
+  --overlay: rgba(18, 18, 18, 0.38);
+  --radius: 8px;
+  --radius-sm: 5px;
+  --shadow: 0 10px 28px rgba(18, 18, 18, 0.1);
   --mono: "JetBrains Mono", "Fira Code", ui-monospace, "SFMono-Regular", Menlo, monospace;
 
-  color-scheme: dark;
+  color-scheme: light;
+  /* Checkboxes, radios y sliders nativos en azul marino. */
+  accent-color: var(--accent);
   font-family: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   font-size: 14px;
   line-height: 1.45;
   color: var(--text);
   background: var(--bg);
   -webkit-font-smoothing: antialiased;
-}
-
-@media (prefers-color-scheme: light) {
-  :root {
-    --bg: #f5f7fa;
-    --bg-elev: #ffffff;
-    --bg-hover: #eef2f6;
-    --bg-input: #ffffff;
-    --border: #e1e6ec;
-    --border-strong: #cdd5df;
-    --text: #17202b;
-    --text-dim: #536171;
-    --text-faint: #8693a2;
-    --accent: #1a9e73;
-    --accent-strong: #14805d;
-    --accent-soft: rgba(26, 158, 115, 0.1);
-    --warn: #b7791f;
-    --danger: #d64545;
-    --info: #2f6fdb;
-    --shadow: 0 10px 30px rgba(20, 30, 45, 0.12);
-    color-scheme: light;
-  }
 }
 
 * {
@@ -73,7 +58,7 @@ select {
 }
 
 ::selection {
-  background: var(--accent-soft);
+  background: var(--accent-ring);
 }
 
 .mono {
@@ -110,10 +95,18 @@ select {
   opacity: 0.5;
   cursor: default;
 }
+/* Deshabilitados en gris neutro, no en un azul lavado. */
+.btn.primary:disabled,
+.btn.solid-danger:disabled {
+  opacity: 1;
+  background: var(--bg-hover);
+  border-color: var(--border);
+  color: var(--text-faint);
+}
 .btn.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #06140f;
+  color: var(--on-accent);
   font-weight: 600;
 }
 .btn.primary:hover:not(:disabled) {
@@ -129,12 +122,15 @@ select {
 .btn.solid-danger {
   background: var(--danger);
   border-color: var(--danger);
-  color: white;
+  color: var(--on-accent);
   font-weight: 600;
 }
 .btn.ghost {
   border-color: transparent;
   background: transparent;
+}
+.btn:not(.primary, .solid-danger, .ghost):hover:not(:disabled) {
+  border-color: var(--text-faint);
 }
 .btn.ghost:hover:not(:disabled) {
   background: var(--bg-hover);
@@ -164,9 +160,33 @@ select {
   outline: none;
   min-width: 0;
 }
+/* Selects con el estilo del tema (sin el degradé nativo de GTK). */
+select.input,
+select {
+  appearance: none;
+  padding-right: 30px;
+  background-color: var(--bg-input);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%233a3a3a' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  cursor: pointer;
+}
+select:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
 .input:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+/* Foco visible con teclado en todos los controles. */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.input:focus-visible {
+  outline: none;
 }
 
 /* ---------- badges ---------- */
@@ -209,6 +229,11 @@ select {
   background: var(--bg-elev);
   border: 1px solid var(--border);
   border-radius: var(--radius);
+}
+
+/* Fondo de los diálogos modales. */
+.overlay {
+  background: var(--overlay);
 }
 
 .progress {

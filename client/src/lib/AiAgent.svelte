@@ -3,6 +3,7 @@
   import { chat } from "./chat.svelte";
   import { api } from "./api";
   import Icon from "./Icon.svelte";
+  import SettingsSection from "./SettingsSection.svelte";
   import type { AgentProfile } from "./types";
 
   const EXAMPLE =
@@ -42,17 +43,10 @@
   }
 </script>
 
-<section class="card section">
-  <div class="sec-head">
-    <Icon name="sparkles" size={18} />
-    <div>
-      <h2>Agente principal</h2>
-      <p class="dim">
-        Ceci tiene un solo chat con un agente. Su nombre y su perfil (personalidad, rol, cómo responder) van en las
-        instrucciones de sistema de cada mensaje.
-      </p>
-    </div>
-  </div>
+<SettingsSection icon="sparkles" title="Agente principal">
+  {#snippet description()}
+    Ceci tiene un solo chat con un agente. Su nombre y su perfil (personalidad, rol, cómo responder) van en las instrucciones de sistema de cada mensaje.
+  {/snippet}
 
   {#if !form}
     <p class="faint">Conectate al worker para configurar el agente.</p>
@@ -103,30 +97,9 @@
       <button class="btn primary" onclick={save} disabled={!dirty || saving || !form.name.trim()}>Guardar</button>
     </div>
   {/if}
-</section>
+</SettingsSection>
 
 <style>
-  .section {
-    padding: 20px;
-  }
-  .sec-head {
-    display: flex;
-    gap: 12px;
-    align-items: flex-start;
-    margin-bottom: 14px;
-  }
-  .sec-head > :global(svg) {
-    margin-top: 3px;
-    color: var(--accent);
-  }
-  h2 {
-    margin: 0;
-    font-size: 15px;
-  }
-  .sec-head p {
-    margin: 2px 0 0;
-    font-size: 13px;
-  }
   .small {
     font-size: 12px;
     margin: 0;

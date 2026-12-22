@@ -4,6 +4,7 @@
   import { api } from "./api";
   import { formatBytes } from "./format";
   import Icon from "./Icon.svelte";
+  import SettingsSection from "./SettingsSection.svelte";
   import AiAgent from "./AiAgent.svelte";
   import AiMemory from "./AiMemory.svelte";
   import AiProviders from "./AiProviders.svelte";
@@ -76,23 +77,16 @@
 <header class="page-head">
   <div>
     <h1>Ajustes</h1>
-    <p class="dim">Conexión con el worker, carpeta de repos y cuenta de GitHub</p>
+    <p class="dim">Worker, carpeta de repos, cuenta de GitHub, agente, memoria y comandos de la IA</p>
   </div>
 </header>
 
 <div class="sections">
   <!-- ------------------------------------------------ worker -->
-  <section class="card section">
-    <div class="sec-head">
-      <Icon name="server" size={18} />
-      <div>
-        <h2>Worker</h2>
-        <p class="dim">
-          Dirección del worker dentro de tu tailnet (Tailscale / MagicDNS). Se guarda en
-          <span class="mono">~/.config/ceci/client.json</span>.
-        </p>
-      </div>
-    </div>
+  <SettingsSection icon="server" title="Worker">
+    {#snippet description()}
+      Dirección del worker dentro de tu tailnet (Tailscale / MagicDNS). Se guarda en <span class="mono">~/.config/ceci/client.json</span>.
+    {/snippet}
     <form class="field-row" onsubmit={(e) => { e.preventDefault(); saveUrl(); }}>
       <input class="input mono grow" bind:value={workerUrl} placeholder="http://mi-worker:7878" />
       <button class="btn primary" disabled={workerUrl === app.settings?.workerUrl}>Guardar</button>
@@ -116,20 +110,13 @@
     {:else if app.settings?.workerUrl}
       <p class="status-line error"><Icon name="alert" size={14} /> Sin conexión con el worker</p>
     {/if}
-  </section>
+  </SettingsSection>
 
   <!-- ------------------------------------------------ carpeta -->
-  <section class="card section">
-    <div class="sec-head">
-      <Icon name="folder" size={18} />
-      <div>
-        <h2>Carpeta de repos</h2>
-        <p class="dim">
-          Ruta en el worker con la estructura <span class="mono">{"{carpeta}/{usuario}/{repo}"}</span>.
-          Se crea si no existe. Podés usar <span class="mono">~</span>.
-        </p>
-      </div>
-    </div>
+  <SettingsSection icon="folder" title="Carpeta de repos">
+    {#snippet description()}
+      Ruta en el worker con la estructura <span class="mono">{"{carpeta}/{usuario}/{repo}"}</span>. Se crea si no existe. Podés usar <span class="mono">~</span>.
+    {/snippet}
     <form class="field-row" onsubmit={(e) => { e.preventDefault(); saveRoot(); }}>
       <input
         class="input mono grow"
@@ -142,17 +129,13 @@
         {#if savingRoot}<Icon name="loader" size={14} class="spin" />{/if} Guardar
       </button>
     </form>
-  </section>
+  </SettingsSection>
 
   <!-- ------------------------------------------------ github -->
-  <section class="card section">
-    <div class="sec-head">
-      <Icon name="github" size={18} />
-      <div>
-        <h2>Cuenta de GitHub</h2>
-        <p class="dim">Se configura con <span class="mono">gh</span> en el worker; el token nunca sale de esa máquina.</p>
-      </div>
-    </div>
+  <SettingsSection icon="github" title="Cuenta de GitHub">
+    {#snippet description()}
+      Se configura con <span class="mono">gh</span> en el worker; el token nunca sale de esa máquina.
+    {/snippet}
 
     {#if !app.status}
       <p class="faint">Conectate al worker para ver el estado.</p>
@@ -214,7 +197,7 @@
         </div>
       </div>
     {/if}
-  </section>
+  </SettingsSection>
 
   <!-- ------------------------------------------------ IA -->
   <AiAgent />
@@ -230,33 +213,12 @@
     gap: 16px;
     max-width: 760px;
   }
-  .section {
-    padding: 20px;
-  }
-  .sec-head {
-    display: flex;
-    gap: 12px;
-    align-items: flex-start;
-    margin-bottom: 14px;
-  }
-  .sec-head > :global(svg) {
-    margin-top: 3px;
-    color: var(--accent);
-  }
-  h2 {
-    margin: 0;
-    font-size: 15px;
-  }
   h3 {
     margin: 0 0 4px;
     font-size: 14px;
     display: flex;
     align-items: center;
     gap: 8px;
-  }
-  .sec-head p {
-    margin: 2px 0 0;
-    font-size: 13px;
   }
   .field-row {
     display: flex;

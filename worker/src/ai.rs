@@ -26,7 +26,12 @@ fn endpoint(provider: &ProviderConfig, path: &str) -> String {
     format!("{}/{}", provider.base_url.trim_end_matches('/'), path)
 }
 
-fn request(http: &reqwest::Client, method: reqwest::Method, provider: &ProviderConfig, path: &str) -> reqwest::RequestBuilder {
+fn request(
+    http: &reqwest::Client,
+    method: reqwest::Method,
+    provider: &ProviderConfig,
+    path: &str,
+) -> reqwest::RequestBuilder {
     let mut req = http.request(method, endpoint(provider, path));
     if let Some(key) = provider.api_key() {
         req = req.bearer_auth(key);
@@ -73,7 +78,11 @@ fn describe(e: reqwest::Error, provider: &ProviderConfig) -> anyhow::Error {
 
 /// Modelos del proveedor. `query` filtra (por ejemplo
 /// `output_modalities=decisions` en OpenRouter lista sólo modelos de decisión).
-pub async fn list_models(http: &reqwest::Client, provider: &ProviderConfig, query: &[(&str, &str)]) -> Result<Vec<String>> {
+pub async fn list_models(
+    http: &reqwest::Client,
+    provider: &ProviderConfig,
+    query: &[(&str, &str)],
+) -> Result<Vec<String>> {
     let res = request(http, reqwest::Method::GET, provider, "models")
         .query(query)
         .timeout(Duration::from_secs(30))
@@ -94,7 +103,12 @@ pub async fn list_models(http: &reqwest::Client, provider: &ProviderConfig, quer
 }
 
 /// Respuesta completa (sin streaming) para tareas internas como resumir.
-pub async fn complete(http: &reqwest::Client, provider: &ProviderConfig, model: &str, messages: &[Value]) -> Result<String> {
+pub async fn complete(
+    http: &reqwest::Client,
+    provider: &ProviderConfig,
+    model: &str,
+    messages: &[Value],
+) -> Result<String> {
     let body = json!({ "model": model, "messages": messages, "stream": false, "temperature": 0.2 });
     let res = request(http, reqwest::Method::POST, provider, "chat/completions")
         .json(&body)
@@ -103,10 +117,9 @@ pub async fn complete(http: &reqwest::Client, provider: &ProviderConfig, model: 
         .await
         .map_err(|e| describe(e, provider))?;
     let body: Value = check(res).await?.json().await?;
-    let content = body
-        .pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("respuesta sin contenido: {}", body.to_string().chars().take(300).collect::<String>()))?;
+    let content = body.pointer("/choices/0/message/content").and_then(Value::as_str).ok_or_else(|| {
+        anyhow!("respuesta sin contenido: {}", body.to_string().chars().take(300).collect::<String>())
+    })?;
     // Algunos modelos mandan el razonamiento inline.
     let text = match (content.find("<think>"), content.find("</think>")) {
         (Some(_), Some(end)) => &content[end + "</think>".len()..],
@@ -120,7 +133,12 @@ pub async fn complete(http: &reqwest::Client, provider: &ProviderConfig, model: 
 }
 
 /// Embeddings vía `POST {baseUrl}/embeddings` (formato OpenAI; Ollama lo sirve en `/v1`).
-pub async fn embed(http: &reqwest::Client, provider: &ProviderConfig, model: &str, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
+pub async fn embed(
+    http: &reqwest::Client,
+    provider: &ProviderConfig,
+    model: &str,
+    inputs: &[String],
+) -> Result<Vec<Vec<f32>>> {
     if inputs.is_empty() {
         return Ok(Vec::new());
     }
@@ -233,7 +251,10 @@ pub fn tool_result_text(call: &ToolCallRecord) -> String {
     }
     match &call.decision {
         Some(d) if !d.approved => match d.by {
-            DecisionBy::User => "The user denied running this command. Do not retry the same command; ask or try another approach.".into(),
+            DecisionBy::User => {
+                "The user denied running this command. Do not retry the same command; ask or try another approach."
+                    .into()
+            }
             DecisionBy::Timeout => "Nobody approved the command in time; it was not run.".into(),
             DecisionBy::Cancelled => "The response was cancelled; the command was not run.".into(),
             _ => format!("The command was not run: {}", d.reason),
@@ -312,7 +333,12 @@ pub enum Piece {
     Content(String),
     Reasoning(String),
     /// Fragmento de un pedido de herramienta (se acumulan por `index`).
-    ToolCall { index: usize, id: Option<String>, name: Option<String>, arguments: String },
+    ToolCall {
+        index: usize,
+        id: Option<String>,
+        name: Option<String>,
+        arguments: String,
+    },
     Done,
 }
 
@@ -384,7 +410,8 @@ impl SseParser {
             }
             let v: Value = serde_json::from_str(data).map_err(|e| anyhow!("fragmento inválido del proveedor: {e}"))?;
             if let Some(err) = v.get("error") {
-                let msg = err.get("message").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| err.to_string());
+                let msg =
+                    err.get("message").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| err.to_string());
                 bail!(msg);
             }
             let Some(delta) = v.pointer("/choices/0/delta") else { continue };
@@ -470,19 +497,7 @@ mod tests {
 
     #[test]
     fn history_skips_empty_messages_and_adds_system() {
-        let msg = |role, content: &str| ChatMessage {
-            role,
-            content: content.into(),
-            reasoning: None,
-            created_at: 0,
-            provider_id: None,
-            model: None,
-            incomplete: false,
-            error: None,
-            tool_calls: vec![],
-            recalled: vec![],
-            compaction: None,
-        };
+        let msg = |role, content: &str| ChatMessage::new(role, content, 0);
         let out = build_messages(Some("sé breve"), &[msg(ChatRole::User, "hola"), msg(ChatRole::Assistant, "")]);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0]["role"], "system");

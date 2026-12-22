@@ -31,13 +31,13 @@ class AppStore {
   /** Ya se intentó cargar la lista de GitHub (evita reintentos en loop). */
   remoteLoaded = $state(false);
 
+  /** Operaciones en curso (clone, pull, login). Las terminadas se avisan con un toast y se descartan. */
   jobs = $state<Job[]>([]);
   toasts = $state<Toast[]>([]);
   private toastId = 0;
 
   /** Repos locales indexados por "owner/name" para cruzar con GitHub. */
   localKeys = $derived(new Set(this.repos.map((r) => `${r.owner}/${r.name}`.toLowerCase())));
-  runningJobs = $derived(this.jobs.filter((j) => j.state.type === "running"));
   loginJob = $derived(this.jobs.find((j) => j.kind.type === "login" && j.state.type === "running") ?? null);
 
   async init() {
@@ -78,12 +78,14 @@ class AppStore {
   }
 
   upsertJob(job: Job) {
-    const i = this.jobs.findIndex((j) => j.id === job.id);
-    const prev = i >= 0 ? this.jobs[i] : null;
-    if (i >= 0) this.jobs[i] = job;
-    else this.jobs = [job, ...this.jobs];
-
-    if (prev?.state.type === "running" && job.state.type !== "running") {
+    const prev = this.jobs.find((j) => j.id === job.id);
+    const others = this.jobs.filter((j) => j.id !== job.id);
+    if (job.state.type === "running") {
+      this.jobs = [job, ...others];
+      return;
+    }
+    this.jobs = others;
+    if (prev) {
       const label = jobLabel(job);
       if (job.state.type === "succeeded") this.toast("ok", `${label}: listo`);
       else this.toast("error", `${label}: ${job.state.error}`);
@@ -100,7 +102,7 @@ class AppStore {
     if (!this.settings?.workerUrl) return;
     await this.refreshStatus();
     this.refreshRepos();
-    api.listJobs().then((j) => (this.jobs = j)).catch(() => {});
+    api.listJobs().then((j) => (this.jobs = j.filter((x) => x.state.type === "running"))).catch(() => {});
     if (this.view === "github") this.refreshRemote();
   }
 
@@ -173,10 +175,6 @@ class AppStore {
     const id = ++this.toastId;
     this.toasts = [...this.toasts, { id, kind, text }];
     setTimeout(() => (this.toasts = this.toasts.filter((t) => t.id !== id)), kind === "error" ? 8000 : 4000);
-  }
-
-  clearFinishedJobs() {
-    this.jobs = this.jobs.filter((j) => j.state.type === "running");
   }
 }
 

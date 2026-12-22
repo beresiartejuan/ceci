@@ -57,7 +57,10 @@ pub async fn poweroff(password: Zeroizing<String>) -> Result<(), PowerError> {
         return Ok(());
     }
     let err = String::from_utf8_lossy(&out.stderr);
-    if err.contains("incorrect password") || err.contains("Sorry, try again") || err.contains("no password was provided") {
+    if err.contains("incorrect password")
+        || err.contains("Sorry, try again")
+        || err.contains("no password was provided")
+    {
         return Err(PowerError::WrongPassword);
     }
     if err.contains("not in the sudoers") || err.contains("not allowed") {

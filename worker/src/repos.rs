@@ -55,7 +55,7 @@ pub fn find_repos(root: &Path) -> Vec<(String, String, PathBuf)> {
             }
         }
     }
-    found.sort_by(|a, b| (a.0.to_lowercase(), a.1.to_lowercase()).cmp(&(b.0.to_lowercase(), b.1.to_lowercase())));
+    found.sort_by_key(|a| (a.0.to_lowercase(), a.1.to_lowercase()));
     found
 }
 

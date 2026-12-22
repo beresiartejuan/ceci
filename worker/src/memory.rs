@@ -166,7 +166,7 @@ impl Store {
     pub async fn list(&self) -> Result<Vec<MemoryItem>> {
         self.with(|entries| {
             let mut items: Vec<MemoryItem> = entries.iter().map(|e| e.item.clone()).collect();
-            items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            items.sort_by_key(|i| std::cmp::Reverse(i.updated_at));
             Ok(items)
         })
         .await
@@ -192,7 +192,8 @@ impl Store {
                     Saved::Replaced(e.item.clone(), old)
                 }
                 _ => {
-                    let item = MemoryItem { id: chats::new_id(), text, source, created_at: now, updated_at: now, model };
+                    let item =
+                        MemoryItem { id: chats::new_id(), text, source, created_at: now, updated_at: now, model };
                     entries.push(Entry { item: item.clone(), embedding });
                     Saved::New(item)
                 }
@@ -205,7 +206,13 @@ impl Store {
 
     /// Los `limit` recuerdos más parecidos a `query` con similitud ≥ `min_score`.
     /// Los indexados con otro modelo se ignoran hasta reindexar.
-    pub async fn search(&self, embedder: &Embedder, query: &str, limit: usize, min_score: f32) -> Result<Vec<MemoryHit>> {
+    pub async fn search(
+        &self,
+        embedder: &Embedder,
+        query: &str,
+        limit: usize,
+        min_score: f32,
+    ) -> Result<Vec<MemoryHit>> {
         if self.with(|e| Ok(e.is_empty())).await? {
             return Ok(Vec::new());
         }
@@ -215,7 +222,11 @@ impl Store {
             let mut hits: Vec<MemoryHit> = entries
                 .iter()
                 .filter(|e| e.item.model == model)
-                .map(|e| MemoryHit { id: e.item.id.clone(), text: e.item.text.clone(), score: cosine(&e.embedding, &q) })
+                .map(|e| MemoryHit {
+                    id: e.item.id.clone(),
+                    text: e.item.text.clone(),
+                    score: cosine(&e.embedding, &q),
+                })
                 .filter(|h| h.score >= min_score)
                 .collect();
             hits.sort_by(|a, b| b.score.total_cmp(&a.score));

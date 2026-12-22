@@ -620,6 +620,26 @@ pub struct ChatMessage {
     pub compaction: Option<CompactionInfo>,
 }
 
+impl ChatMessage {
+    /// Mensaje sin metadatos (modelo, herramientas, errores…), que se
+    /// completan con la sintaxis de actualización de structs.
+    pub fn new(role: ChatRole, content: impl Into<String>, created_at: u64) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            reasoning: None,
+            created_at,
+            provider_id: None,
+            model: None,
+            incomplete: false,
+            error: None,
+            tool_calls: Vec::new(),
+            recalled: Vec::new(),
+            compaction: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionInfo {
@@ -670,24 +690,46 @@ pub struct SendMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ChatStreamEvent {
-    Delta { content: String },
-    Reasoning { content: String },
+    Delta {
+        content: String,
+    },
+    Reasoning {
+        content: String,
+    },
     /// La IA pidió (o se actualizó) una herramienta: decisión, resultado…
-    ToolCall { call: ToolCallRecord },
+    ToolCall {
+        call: ToolCallRecord,
+    },
     /// Tamaño del contexto que se le manda al modelo en este paso.
-    Context { info: ContextInfo },
+    Context {
+        info: ContextInfo,
+    },
     /// Empezó una compactación del historial.
     Compacting,
     /// El resumen quedó guardado en `index` del historial.
-    Compacted { index: usize, message: ChatMessage },
+    Compacted {
+        index: usize,
+        message: ChatMessage,
+    },
     /// Recuerdos encontrados para esta respuesta (antes del primer texto).
-    Recalled { hits: Vec<MemoryHit> },
+    Recalled {
+        hits: Vec<MemoryHit>,
+    },
     /// Hace falta que el usuario apruebe o rechace el comando.
-    ApprovalRequired { approval_id: String, call: ToolCallRecord },
+    ApprovalRequired {
+        approval_id: String,
+        call: ToolCallRecord,
+    },
     /// Terminó un paso intermedio (texto + herramientas); sigue otro.
-    StepDone { message: ChatMessage },
-    Done { message: ChatMessage },
-    Error { error: String },
+    StepDone {
+        message: ChatMessage,
+    },
+    Done {
+        message: ChatMessage,
+    },
+    Error {
+        error: String,
+    },
 }
 
 // ---------------------------------------------------------------- errores

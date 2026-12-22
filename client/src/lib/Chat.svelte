@@ -130,7 +130,7 @@
         <button
           class={["btn icon", { on: chat.toolsEnabled && chat.allowTools }]}
           title={!chat.toolsEnabled
-            ? "Activá los comandos en Ajustes → IA"
+            ? "Activá los comandos en Ajustes → Comandos de la IA"
             : chat.allowTools
               ? "Puede ejecutar comandos en el worker (clic para desactivar)"
               : "Comandos desactivados (clic para activar)"}
@@ -193,7 +193,7 @@
           <Icon name="sparkles" size={36} />
           <h3>Hola, soy {chat.agentName}</h3>
           <p>
-            Este chat se guarda en el worker y sigue donde lo dejaste. Mi nombre y mi perfil se cambian en Ajustes → IA.
+            Este chat se guarda en el worker y sigue donde lo dejaste. Mi nombre y mi perfil se cambian en Ajustes → Agente principal.
           </p>
         </div>
       {:else}

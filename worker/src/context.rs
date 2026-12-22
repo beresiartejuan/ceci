@@ -59,10 +59,10 @@ pub fn build(system_prompt: &str, conv: &Conversation) -> Vec<Value> {
     let mut history: Vec<ChatMessage> = Vec::with_capacity(tail.len() + 1);
     // Si el corte cayó en medio de una respuesta, el pedido que la originó
     // va literal para que el modelo sepa qué estaba haciendo.
-    if tail.first().is_none_or(|m| m.role != ChatRole::User) {
-        if let Some(u) = conv.messages[..start].iter().rev().find(|m| m.role == ChatRole::User) {
-            history.push(u.clone());
-        }
+    if tail.first().is_none_or(|m| m.role != ChatRole::User)
+        && let Some(u) = conv.messages[..start].iter().rev().find(|m| m.role == ChatRole::User)
+    {
+        history.push(u.clone());
     }
     history.extend(tail.iter().filter(|m| m.compaction.is_none()).cloned());
     ai::build_messages(Some(&sp), &history)
@@ -160,7 +160,8 @@ async fn summarize(
     let mut i = 0;
     while i < parts.len() {
         chunk.clear();
-        while i < parts.len() && (chunk.is_empty() || estimate_text(&chunk) + estimate_text(&parts[i]) <= CHUNK_TOKENS) {
+        while i < parts.len() && (chunk.is_empty() || estimate_text(&chunk) + estimate_text(&parts[i]) <= CHUNK_TOKENS)
+        {
             chunk.push_str(&parts[i]);
             chunk.push_str("\n\n");
             i += 1;
@@ -169,7 +170,8 @@ async fn summarize(
             Some(s) => format!("Resumen previo:\n{s}\n\nMensajes nuevos:\n{chunk}"),
             None => format!("Mensajes:\n{chunk}"),
         };
-        let messages = [json!({ "role": "system", "content": SUMMARY_PROMPT }), json!({ "role": "user", "content": user })];
+        let messages =
+            [json!({ "role": "system", "content": SUMMARY_PROMPT }), json!({ "role": "user", "content": user })];
         summary = Some(ai::complete(http, provider, model, &messages).await?);
     }
     Ok(summary.unwrap_or_default())
@@ -218,17 +220,10 @@ pub async fn compact(
     conv.messages.insert(
         index,
         ChatMessage {
-            role: ChatRole::System,
-            content: summary,
-            reasoning: None,
-            created_at: chats::now(),
             provider_id: Some(provider.id.clone()),
             model: Some(model.to_string()),
-            incomplete: false,
-            error: None,
-            tool_calls: vec![],
-            recalled: vec![],
             compaction: Some(CompactionInfo { messages: cut, tokens_before, tokens_after: 0 }),
+            ..ChatMessage::new(ChatRole::System, summary, chats::now())
         },
     );
     let after = estimate(&build(system_prompt, conv));
@@ -243,19 +238,7 @@ mod tests {
     use super::*;
 
     fn msg(role: ChatRole, content: &str) -> ChatMessage {
-        ChatMessage {
-            role,
-            content: content.into(),
-            reasoning: None,
-            created_at: 0,
-            provider_id: None,
-            model: None,
-            incomplete: false,
-            error: None,
-            tool_calls: vec![],
-            recalled: vec![],
-            compaction: None,
-        }
+        ChatMessage::new(role, content, 0)
     }
 
     fn summary(text: &str) -> ChatMessage {
@@ -308,7 +291,8 @@ mod tests {
         assert!(estimate(&m) <= 1_000);
         assert_eq!(m.last().unwrap()["content"], "último");
 
-        let mut alone = vec![json!({"role": "system", "content": "s"}), json!({"role": "user", "content": "y".repeat(30_000)})];
+        let mut alone =
+            vec![json!({"role": "system", "content": "s"}), json!({"role": "user", "content": "y".repeat(30_000)})];
         assert!(fit(&mut alone, 2_000));
         assert!(estimate(&alone) <= 2_000);
         assert!(!fit(&mut alone, 2_000));

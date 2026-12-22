@@ -71,9 +71,45 @@ pub fn hard_rule(command: &str) -> Option<&'static str> {
 // ---------------------------------------------------------------- respaldo sin modelo
 
 const READ_ONLY: &[&str] = &[
-    "ls", "pwd", "cat", "head", "tail", "wc", "grep", "rg", "fd", "fdfind", "du", "df", "free", "uptime", "whoami",
-    "id", "uname", "date", "echo", "which", "file", "stat", "tree", "ps", "lsblk", "hostname", "env", "printenv",
-    "realpath", "basename", "dirname", "sort", "uniq", "cut", "less", "more", "diff", "md5sum", "sha256sum",
+    "ls",
+    "pwd",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "grep",
+    "rg",
+    "fd",
+    "fdfind",
+    "du",
+    "df",
+    "free",
+    "uptime",
+    "whoami",
+    "id",
+    "uname",
+    "date",
+    "echo",
+    "which",
+    "file",
+    "stat",
+    "tree",
+    "ps",
+    "lsblk",
+    "hostname",
+    "env",
+    "printenv",
+    "realpath",
+    "basename",
+    "dirname",
+    "sort",
+    "uniq",
+    "cut",
+    "less",
+    "more",
+    "diff",
+    "md5sum",
+    "sha256sum",
 ];
 const GIT_READ_ONLY: &[&str] = &["status", "log", "diff", "show", "branch", "remote", "rev-parse", "describe", "tag"];
 
@@ -173,10 +209,10 @@ fn parse_answers(v: &Value) -> Result<RiskAssessment> {
     let mut probabilities = vec![0.0f32; 4];
     if let Some(p) = risk.get("probabilities").and_then(Value::as_object) {
         for (k, val) in p {
-            if let (Ok(i), Some(x)) = (k.parse::<usize>(), val.as_f64()) {
-                if i < 4 {
-                    probabilities[i] = x as f32;
-                }
+            if let (Ok(i), Some(x)) = (k.parse::<usize>(), val.as_f64())
+                && i < 4
+            {
+                probabilities[i] = x as f32;
             }
         }
     }
@@ -184,12 +220,7 @@ fn parse_answers(v: &Value) -> Result<RiskAssessment> {
     if probabilities.iter().sum::<f32>() <= 0.0 {
         probabilities[(score.round().clamp(0.0, 3.0)) as usize] = 1.0;
     }
-    let level = probabilities
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(i, _)| i as u8)
-        .unwrap_or(0);
+    let level = probabilities.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u8).unwrap_or(0);
     let on_task = v.pointer("/answers/on_task/noul").and_then(Value::as_f64).map(|x| x as f32);
     Ok(RiskAssessment { score, level, probabilities, on_task, model: String::new(), latency_ms: 0 })
 }
@@ -224,15 +255,12 @@ pub fn decide(trust: u8, rule: Option<&str>, risk: Option<&RiskAssessment>, read
     let excess: f32 = risk.probabilities.iter().skip(max_level as usize + 1).sum();
     let level_name = RISK_NAMES[risk.level.min(3) as usize];
     if excess > MAX_EXCESS_PROBABILITY {
-        return ask(format!(
-            "riesgo estimado: {level_name} ({:.0}% de superar lo permitido)",
-            excess * 100.0
-        ));
+        return ask(format!("riesgo estimado: {level_name} ({:.0}% de superar lo permitido)", excess * 100.0));
     }
-    if let Some(p) = risk.on_task {
-        if p < MIN_ON_TASK {
-            return ask(format!("no parece relacionado con lo que pediste ({:.0}%)", p * 100.0));
-        }
+    if let Some(p) = risk.on_task
+        && p < MIN_ON_TASK
+    {
+        return ask(format!("no parece relacionado con lo que pediste ({:.0}%)", p * 100.0));
     }
     Verdict { auto_approve: true, reason: format!("riesgo estimado: {level_name}") }
 }
