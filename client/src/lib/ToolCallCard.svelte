@@ -39,11 +39,44 @@
     };
   });
 
+  const MEMORY: Record<string, { label: string; arg: string }> = {
+    remember: { label: "Guardó en la memoria", arg: "text" },
+    recall: { label: "Buscó en la memoria", arg: "query" },
+    forget: { label: "Olvidó un recuerdo", arg: "id" },
+  };
+  let memory = $derived(MEMORY[call.name] ?? null);
+  let memoryArg = $derived.by(() => {
+    if (!memory) return "";
+    try {
+      return String(JSON.parse(call.arguments)?.[memory.arg] ?? "");
+    } catch {
+      return "";
+    }
+  });
+
   function fmtMs(ms: number) {
     return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`;
   }
 </script>
 
+{#if memory}
+  <div class="tool mem">
+    <div class="head">
+      <Icon name="brain" size={14} />
+      <span class="mem-label">{memory.label}</span>
+      {#if !call.output && d?.approved}<Icon name="loader" size={13} class="spin" />{/if}
+      {#if d && !d.approved && d.by !== "pending"}<span class="badge danger">{d.reason}</span>{/if}
+    </div>
+    {#if memoryArg}<p class="mem-arg">{memoryArg}</p>{/if}
+    {#if call.output}
+      <button class="toggle faint" onclick={() => (open = !open)}>
+        <Icon name="chevron" size={12} class={open ? "rot" : ""} />
+        {open ? "Ocultar resultado" : "Ver resultado"}
+      </button>
+      {#if open}<pre>{call.output}</pre>{/if}
+    {/if}
+  </div>
+{:else}
 <div class={["tool", { awaiting }]}>
   <div class="head">
     <Icon name="terminal" size={14} />
@@ -87,6 +120,7 @@
     {/if}
   {/if}
 </div>
+{/if}
 
 <style>
   .tool {
@@ -100,6 +134,19 @@
   .tool.awaiting {
     border-color: var(--warn);
     box-shadow: 0 0 0 3px var(--warn-soft);
+  }
+  .tool.mem {
+    background: transparent;
+    border-style: dashed;
+  }
+  .mem-label {
+    flex: 1;
+    color: var(--text-dim);
+    font-size: 12.5px;
+  }
+  .mem-arg {
+    margin: 4px 0 0 22px;
+    font-size: 13px;
   }
   .head {
     display: flex;

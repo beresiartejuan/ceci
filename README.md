@@ -6,7 +6,7 @@ App distribuida en dos máquinas Linux conectadas por **Tailscale**:
 - **client** (`client/`): app de escritorio Tauri 2 + SvelteKit (Svelte 5). Habla con el worker por HTTP + SSE.
 - **protocol** (`crates/protocol/`): tipos compartidos (serde) entre ambos.
 
-Funciones actuales: listar repos del worker (tamaño en disco, rama, cambios, commits adelante/atrás, último commit), descargar repos (incluidos privados), actualizarlos (`git pull --ff-only`), borrarlos localmente, configurar la cuenta de `gh` del worker (device flow o token) chatear con un agente principal (un solo chat, con nombre y perfil configurables) usando cualquier API compatible con OpenAI (OpenRouter, Groq, Gemini, Ollama, OpenAI, DeepSeek…), dejar que la IA ejecute comandos en el worker con auto-aprobación según un nivel de confianza, y buscar archivos por nombre en `/home`, `/mnt`, `/opt` y `/media` (en paralelo, con el crate `ignore` de ripgrep/fd, omitiendo `node_modules`, `.git`, `target` y similares).
+Funciones actuales: listar repos del worker (tamaño en disco, rama, cambios, commits adelante/atrás, último commit), descargar repos (incluidos privados), actualizarlos (`git pull --ff-only`), borrarlos localmente, configurar la cuenta de `gh` del worker (device flow o token) chatear con un agente principal (un solo chat, con nombre y perfil configurables y memoria semántica) usando cualquier API compatible con OpenAI (OpenRouter, Groq, Gemini, Ollama, OpenAI, DeepSeek…), dejar que la IA ejecute comandos en el worker con auto-aprobación según un nivel de confianza, y buscar archivos por nombre en `/home`, `/mnt`, `/opt` y `/media` (en paralelo, con el crate `ignore` de ripgrep/fd, omitiendo `node_modules`, `.git`, `target` y similares).
 
 ## Requisitos
 
@@ -41,7 +41,19 @@ Cada proveedor necesita una `baseUrl` compatible con OpenAI (sin `/chat/completi
 
 ### Agente principal
 
-Hay un solo chat, con un agente cuyo nombre y perfil se configuran en **Ajustes → Agente principal** (o en `ai.agent` de `worker.json`). El perfil (personalidad, rol, cómo responder) va en el mensaje de sistema de cada pedido. El historial completo se guarda en el worker, pero al modelo sólo se le mandan los últimos `historyLimit` mensajes (40 por defecto). Las configs viejas con `ai.systemPrompt` se migran solas al perfil.
+Hay un solo chat, con un agente cuyo nombre y perfil se configuran en **Ajustes → Agente principal** (o en `ai.agent` de `worker.json`). El perfil (personalidad, rol, cómo responder) va en el mensaje de sistema de cada pedido. El historial completo se guarda en el worker. Las configs viejas con `ai.systemPrompt` se migran solas al perfil.
+
+**Contexto y compactación.** Lo que recibe el modelo (mensaje de sistema + herramientas + historial desde la última compactación) se mide en tokens estimados (≈ 3 caracteres por token, a propósito de más). Al pasar `compactAt` (120.000 por defecto), el mismo modelo del chat resume la parte vieja del historial —por tramos si es muy larga, integrando el resumen anterior— y conserva literal lo más reciente (≈ un cuarto del umbral, empezando en un mensaje tuyo). El resumen queda guardado en el chat y va dentro del mensaje de sistema. Se revisa antes de cada paso, así que también funciona en respuestas largas con muchos comandos. Nunca se mandan más de `contextLimit` tokens (400.000 por defecto): si aun compactando no entra, se descartan los mensajes más viejos y, en último caso, se recortan los textos más largos. En el chat se ve el contexto estimado y hay un botón para compactar a mano.
+
+### Memoria semántica
+
+El agente tiene memoria de largo plazo en `~/.local/share/ceci/memory.json` del worker. Con la herramienta `remember` guarda datos durables (un dato por recuerdo), con `recall` busca y con `forget` borra; además, antes de cada respuesta se buscan los recuerdos más parecidos al mensaje y se agregan al mensaje de sistema. Estas herramientas no piden aprobación porque no tocan el sistema.
+
+Los embeddings salen de cualquier proveedor con `/embeddings` estilo OpenAI. Lo recomendado es Ollama en el worker con `embeddinggemma:300m` (`ollama pull embeddinggemma:300m`), así nada sale de tu red. Para EmbeddingGemma se usan sus prefijos de consulta y de documento. La búsqueda es por similitud coseno; con este modelo, lo relevante suele dar entre 0,30 y 0,50 (`minScore` por defecto: 0,30), y un recuerdo nuevo con similitud ≥ 0,82 a uno existente lo reemplaza. Si cambiás de modelo, hay que reindexar desde Ajustes → Memoria.
+
+### Apagado remoto
+
+El botón de encendido junto al nombre del worker lo apaga con `sudo poweroff`. La app pide la contraseña de sudo cada vez: viaja sólo en ese pedido (por Tailscale), el worker se la pasa a sudo por stdin con `sudo -S -k` (sin dejar credenciales cacheadas) y la borra de la memoria. No se guarda ni aparece en logs.
 
 ### Comandos de la IA y auto-aprobación
 
@@ -101,7 +113,15 @@ Logs del worker: `ssh <host> journalctl --user -u ceci-worker -f`
 | DELETE | `/api/ai/providers/{id}` | borrar proveedor |
 | GET | `/api/ai/providers/{id}/models` | modelos disponibles (`/models` del proveedor) |
 | GET | `/api/ai/providers/{id}/decision-models` | modelos de decisión para el juez (`/models?output_modalities=decisions`) |
-| PUT | `/api/ai/agent` | nombre, perfil e historial que recibe el agente principal |
+| PUT | `/api/ai/agent` | nombre, perfil, límite de contexto y umbral de compactación del agente principal |
+| PUT | `/api/ai/memory/settings` | activar la memoria, proveedor y modelo de embeddings, cantidad y similitud mínima |
+| GET/POST | `/api/ai/memory` | listar / agregar recuerdos |
+| DELETE | `/api/ai/memory/{id}` | olvidar un recuerdo |
+| POST | `/api/ai/memory/search` | búsqueda semántica (con puntaje) |
+| POST | `/api/ai/memory/reindex` | recalcular embeddings con el modelo actual |
+| POST | `/api/system/poweroff` | apagar el worker (`{ "password": "…" }` de sudo; no se guarda) |
+| GET | `/api/ai/chat/context` | tamaño estimado del contexto, límite y umbral de compactación |
+| POST | `/api/ai/chat/compact` | compactar el historial ya |
 | GET/DELETE | `/api/ai/chat` | ver / borrar el historial del chat principal |
 | POST | `/api/ai/chat/messages` | enviar mensaje → respuesta en streaming (SSE), con `allowTools` |
 | PUT | `/api/ai/tools` | habilitar comandos, nivel de confianza, modelo de decisión |

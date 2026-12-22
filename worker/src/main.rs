@@ -5,11 +5,14 @@ mod ai;
 mod chats;
 mod cmd;
 mod config;
+mod context;
 mod decisions;
 mod exec;
 mod files;
 mod gh;
 mod jobs;
+mod memory;
+mod power;
 mod repos;
 
 use std::collections::HashSet;
@@ -46,6 +49,10 @@ struct AppState {
     generating: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Comandos esperando que el usuario los apruebe.
     approvals: agent::Approvals,
+    /// Memoria semántica del agente.
+    memory: memory::Store,
+    /// Evita dos intentos de apagado a la vez.
+    powering_off: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -245,6 +252,7 @@ fn ai_settings_of(cfg: &config::FileConfig) -> AiSettings {
         providers: cfg.ai.providers.iter().map(config::ProviderConfig::info).collect(),
         default_provider: cfg.ai.default_provider.clone(),
         agent: cfg.ai.agent.clone(),
+        memory: cfg.ai.memory.clone(),
         tools: cfg.ai.tools.clone(),
     }
 }
@@ -407,6 +415,119 @@ async fn ai_decision_models(State(st): State<AppState>, Path(id): Path<String>) 
     Ok(Json(models))
 }
 
+// ---------------------------------------------------------------- memoria
+
+fn embedder_of(st: &AppState, settings: &MemorySettings) -> Result<memory::Embedder, AppError> {
+    let id = settings.provider_id.as_deref().ok_or_else(|| AppError::bad("elegí el proveedor de embeddings de la memoria"))?;
+    Ok(memory::Embedder { http: st.http.clone(), provider: provider_of(st, id)?, model: settings.model.clone() })
+}
+
+fn embedder(st: &AppState) -> Result<memory::Embedder, AppError> {
+    let settings = st.config.read().unwrap().ai.memory.clone();
+    embedder_of(st, &settings)
+}
+
+/// Memoria para una respuesta del agente, si está activada y bien configurada.
+fn memory_ctx(st: &AppState, ai_cfg: &config::AiConfig) -> Option<agent::MemoryCtx> {
+    let settings = ai_cfg.memory.clone();
+    if !settings.enabled {
+        return None;
+    }
+    let embedder = embedder_of(st, &settings).ok()?;
+    Some(agent::MemoryCtx { store: st.memory.clone(), embedder, settings })
+}
+
+fn memory_err(e: anyhow::Error) -> AppError {
+    AppError(StatusCode::BAD_GATEWAY, format!("{e:#}"))
+}
+
+async fn ai_set_memory(State(st): State<AppState>, Json(mut m): Json<MemorySettings>) -> ApiResult<AiSettings> {
+    m.model = m.model.trim().to_string();
+    if m.model.is_empty() {
+        return Err(AppError::bad("elegí un modelo de embeddings"));
+    }
+    if !(1..=20).contains(&m.recall_k) {
+        return Err(AppError::bad("la cantidad de recuerdos va de 1 a 20"));
+    }
+    if !(0.0..=1.0).contains(&m.min_score) {
+        return Err(AppError::bad("la similitud mínima va de 0 a 1"));
+    }
+    m.provider_id = m.provider_id.filter(|p| !p.is_empty());
+    if m.enabled && m.provider_id.is_none() {
+        return Err(AppError::bad("para activar la memoria elegí un proveedor de embeddings"));
+    }
+    update_config(&st, |cfg| {
+        if let Some(id) = &m.provider_id {
+            if cfg.ai.provider(id).is_none() {
+                return Err(AppError::bad(format!("no existe el proveedor {id}")));
+            }
+        }
+        cfg.ai.memory = m;
+        Ok(())
+    })
+}
+
+async fn list_memory(State(st): State<AppState>) -> ApiResult<Vec<MemoryItem>> {
+    Ok(Json(st.memory.list().await?))
+}
+
+async fn add_memory(State(st): State<AppState>, Json(req): Json<NewMemory>) -> ApiResult<MemoryItem> {
+    let e = embedder(&st)?;
+    memory::clean_text(&req.text).map_err(|e| AppError::bad(format!("{e:#}")))?;
+    let item = match st.memory.add(&e, &req.text, MemorySource::User).await.map_err(memory_err)? {
+        memory::Saved::New(item) | memory::Saved::Replaced(item, _) => item,
+    };
+    Ok(Json(item))
+}
+
+async fn delete_memory(State(st): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, AppError> {
+    match st.memory.delete(&id).await? {
+        Some(_) => Ok(StatusCode::NO_CONTENT),
+        None => Err(AppError(StatusCode::NOT_FOUND, "no existe ese recuerdo".into())),
+    }
+}
+
+async fn search_memory(State(st): State<AppState>, Json(req): Json<MemorySearch>) -> ApiResult<Vec<MemoryHit>> {
+    let query = req.query.trim();
+    if query.is_empty() {
+        return Err(AppError::bad("escribí qué buscar"));
+    }
+    let e = embedder(&st)?;
+    let limit = req.limit.unwrap_or(10).clamp(1, 50);
+    // Desde Ajustes se muestran todos los parecidos, con su puntaje.
+    Ok(Json(st.memory.search(&e, query, limit, 0.0).await.map_err(memory_err)?))
+}
+
+async fn reindex_memory(State(st): State<AppState>) -> ApiResult<ReindexResult> {
+    let e = embedder(&st)?;
+    let count = st.memory.reindex(&e).await.map_err(memory_err)?;
+    tracing::info!("memoria reindexada con {}: {count} recuerdos", e.model);
+    Ok(Json(ReindexResult { count }))
+}
+
+// ---------------------------------------------------------------- apagado
+
+async fn power_off(State(st): State<AppState>, Json(req): Json<PowerOff>) -> Result<StatusCode, AppError> {
+    let password = zeroize::Zeroizing::new(req.password);
+    let Ok(_lock) = st.powering_off.try_lock() else {
+        return Err(AppError(StatusCode::CONFLICT, "ya hay un apagado en curso".into()));
+    };
+    match power::poweroff(password).await {
+        Ok(()) => {
+            tracing::warn!("apagando el worker a pedido del cliente");
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Err(power::PowerError::WrongPassword) => {
+            tracing::warn!("intento de apagado con contraseña incorrecta");
+            Err(AppError(StatusCode::FORBIDDEN, "contraseña de sudo incorrecta".into()))
+        }
+        Err(power::PowerError::NotAllowed) => {
+            Err(AppError(StatusCode::FORBIDDEN, "el usuario del worker no puede usar sudo para apagar".into()))
+        }
+        Err(power::PowerError::Other(e)) => Err(AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))),
+    }
+}
+
 /// Clave de `generating` del chat principal.
 const MAIN_CHAT: &str = "main";
 
@@ -419,8 +540,11 @@ async fn ai_set_agent(State(st): State<AppState>, Json(mut a): Json<AgentProfile
         return Err(AppError::bad("el nombre puede tener hasta 40 caracteres"));
     }
     a.profile = a.profile.trim().to_string();
-    if !(2..=500).contains(&a.history_limit) {
-        return Err(AppError::bad("el historial tiene que estar entre 2 y 500 mensajes"));
+    if !(8_000..=2_000_000).contains(&a.context_limit) {
+        return Err(AppError::bad("el límite de contexto va de 8.000 a 2.000.000 tokens"));
+    }
+    if a.compact_at < 4_000 || a.compact_at >= a.context_limit {
+        return Err(AppError::bad("la compactación tiene que empezar antes del límite de contexto (y desde 4.000 tokens)"));
     }
     update_config(&st, |cfg| {
         cfg.ai.agent = a;
@@ -430,6 +554,54 @@ async fn ai_set_agent(State(st): State<AppState>, Json(mut a): Json<AgentProfile
 
 async fn get_chat() -> ApiResult<Conversation> {
     let conv = tokio::task::spawn_blocking(chats::load).await.map_err(|e| anyhow!("{e}"))??;
+    Ok(Json(conv))
+}
+
+/// Sistema y herramientas como en una respuesta con comandos habilitados.
+fn chat_context_of(st: &AppState) -> anyhow::Result<(ContextInfo, String, config::AiConfig)> {
+    let ai_cfg = st.config.read().unwrap().ai.clone();
+    let tools = Some(ai_cfg.tools.clone()).filter(|t| t.enabled);
+    let memory = memory_ctx(st, &ai_cfg).is_some();
+    let system_prompt = agent::system_prompt(&ai_cfg.agent, tools.as_ref(), memory);
+    let mut defs = Vec::new();
+    if tools.is_some() {
+        defs.extend(ai::run_command_tool().as_array().cloned().unwrap_or_default());
+    }
+    if memory {
+        defs.extend(ai::memory_tools().as_array().cloned().unwrap_or_default());
+    }
+    let defs = Some(serde_json::Value::Array(defs)).filter(|d| d.as_array().is_some_and(|a| !a.is_empty()));
+    let conv = chats::load()?;
+    Ok((agent::context_info(&system_prompt, &conv, defs.as_ref(), &ai_cfg.agent), system_prompt, ai_cfg))
+}
+
+async fn chat_context(State(st): State<AppState>) -> ApiResult<ContextInfo> {
+    Ok(Json(chat_context_of(&st)?.0))
+}
+
+/// Compacta el historial ya, sin esperar a llegar al umbral.
+async fn compact_chat(State(st): State<AppState>) -> ApiResult<Conversation> {
+    if !st.generating.lock().unwrap().insert(MAIN_CHAT.to_string()) {
+        return Err(AppError(StatusCode::CONFLICT, "hay una respuesta en curso".into()));
+    }
+    let _guard = GeneratingGuard(st.generating.clone(), MAIN_CHAT.to_string());
+    let (_, system_prompt, ai_cfg) = chat_context_of(&st)?;
+    let mut conv = chats::load()?;
+    let provider_id = conv.provider_id.clone().or(ai_cfg.default_provider.clone()).ok_or_else(|| AppError::bad("no hay proveedor"))?;
+    let provider = provider_of(&st, &provider_id)?;
+    let model = conv
+        .model
+        .clone()
+        .or(provider.default_model.clone())
+        .ok_or_else(|| AppError::bad("no hay modelo para resumir"))?;
+    // Al forzar, se conserva literal sólo lo más reciente (≈ un cuarto del umbral).
+    let index = context::compact(&st.http, &provider, &model, &mut conv, &system_prompt, ai_cfg.agent.compact_at)
+        .await
+        .map_err(|e| AppError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    if index.is_none() {
+        return Err(AppError::bad("no hay nada viejo para compactar: todo el historial es reciente"));
+    }
+    chats::save(&conv)?;
     Ok(Json(conv))
 }
 
@@ -482,6 +654,8 @@ async fn send_message(
         incomplete: false,
         error: None,
         tool_calls: vec![],
+        recalled: vec![],
+        compaction: None,
     });
     conv.provider_id = Some(provider.id.clone());
     conv.model = Some(model.clone());
@@ -490,9 +664,8 @@ async fn send_message(
 
     let ai_cfg = st.config.read().unwrap().ai.clone();
     let tools = Some(ai_cfg.tools.clone()).filter(|t| req.allow_tools && t.enabled);
-    let system_prompt = agent::system_prompt(&ai_cfg.agent, tools.as_ref());
-    let history = chats::recent(&conv.messages, ai_cfg.agent.history_limit);
-    let messages = ai::build_messages(Some(&system_prompt), history);
+    let memory = memory_ctx(&st, &ai_cfg);
+    let system_prompt = agent::system_prompt(&ai_cfg.agent, tools.as_ref(), memory.is_some());
     let decision_provider =
         ai_cfg.tools.decision_provider_id.as_deref().and_then(|id| ai_cfg.provider(id)).cloned();
     let user_request = conv.messages.last().map(|m| m.content.clone()).unwrap_or_default();
@@ -502,11 +675,14 @@ async fn send_message(
         provider,
         model,
         temperature: req.temperature,
-        messages,
+        system_prompt,
+        conv,
+        agent: ai_cfg.agent.clone(),
         tools,
         decision_provider,
         user_request,
         approvals: st.approvals.clone(),
+        memory,
     };
     tokio::spawn(async move {
         let _guard = guard;
@@ -559,6 +735,8 @@ async fn main() -> anyhow::Result<()> {
         http: ai::http_client(),
         generating: Default::default(),
         approvals: Default::default(),
+        memory: Default::default(),
+        powering_off: Default::default(),
     };
 
     let app = Router::new()
@@ -584,6 +762,14 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/ai/agent", put(ai_set_agent))
         .route("/api/ai/chat", get(get_chat).delete(clear_chat))
         .route("/api/ai/chat/messages", post(send_message))
+        .route("/api/ai/chat/context", get(chat_context))
+        .route("/api/ai/chat/compact", post(compact_chat))
+        .route("/api/ai/memory/settings", put(ai_set_memory))
+        .route("/api/ai/memory", get(list_memory).post(add_memory))
+        .route("/api/ai/memory/search", post(search_memory))
+        .route("/api/ai/memory/reindex", post(reindex_memory))
+        .route("/api/ai/memory/{id}", delete(delete_memory))
+        .route("/api/system/poweroff", post(power_off))
         .route("/api/ai/tools", put(ai_set_tools))
         .route("/api/ai/tools/evaluate", post(ai_evaluate_command))
         .route("/api/ai/approvals/{id}", post(ai_answer_approval))

@@ -5,6 +5,7 @@
   import { formatBytes } from "./format";
   import Icon from "./Icon.svelte";
   import AiAgent from "./AiAgent.svelte";
+  import AiMemory from "./AiMemory.svelte";
   import AiProviders from "./AiProviders.svelte";
   import AiTools from "./AiTools.svelte";
 
@@ -218,6 +219,7 @@
   <!-- ------------------------------------------------ IA -->
   <AiAgent />
   <AiProviders />
+  <AiMemory />
   <AiTools />
 </div>
 

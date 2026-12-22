@@ -6,7 +6,16 @@
     "agent": {
       "name": "Ceci",
       "profile": "Respondé en español, de forma concisa.",
-      "historyLimit": 40
+      "contextLimit": 400000,
+      "compactAt": 120000
+    },
+    "memory": {
+      "enabled": true,
+      "providerId": "ollama",
+      "model": "embeddinggemma:300m",
+      "autoRecall": true,
+      "recallK": 5,
+      "minScore": 0.3
     },
     "providers": [
       {

@@ -12,7 +12,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use ceci_protocol::{AgentProfile, AiProviderInfo, DEFAULT_PORT, ToolSettings, WorkerConfig};
+use ceci_protocol::{AgentProfile, AiProviderInfo, MemorySettings, DEFAULT_PORT, ToolSettings, WorkerConfig};
 use serde::{Deserialize, Serialize};
 
 /// Archivo completo del worker. `WorkerConfig` (lo que el cliente puede
@@ -50,6 +50,9 @@ pub struct AiConfig {
     /// Herramientas (comandos) y auto-aprobación.
     #[serde(default)]
     pub tools: ToolSettings,
+    /// Memoria semántica del agente.
+    #[serde(default)]
+    pub memory: MemorySettings,
 }
 
 impl AiConfig {
@@ -58,6 +61,7 @@ impl AiConfig {
             && self.default_provider.is_none()
             && self.agent == AgentProfile::default()
             && self.tools == ToolSettings::default()
+            && self.memory == MemorySettings::default()
     }
 
     pub fn provider(&self, id: &str) -> Option<&ProviderConfig> {

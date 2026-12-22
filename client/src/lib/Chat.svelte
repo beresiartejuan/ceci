@@ -5,6 +5,7 @@
   import Icon from "./Icon.svelte";
   import Markdown from "./Markdown.svelte";
   import ToolCallCard from "./ToolCallCard.svelte";
+  import RecalledMemories from "./RecalledMemories.svelte";
   import type { ChatMessage } from "./types";
 
   let draft = $state("");
@@ -55,6 +56,14 @@
     });
   }
 
+  function k(n: number) {
+    return n >= 1000 ? `${Math.round(n / 1000)}K` : `${n}`;
+  }
+
+  async function compactNow() {
+    await app.run(() => chat.compactNow(), "Contexto compactado");
+  }
+
   async function clearHistory() {
     confirmClear = false;
     await app.run(() => chat.clear(), "Historial borrado");
@@ -73,6 +82,9 @@
   let noProviders = $derived(chat.settings !== null && chat.settings.providers.length === 0);
   let canSend = $derived(!!draft.trim() && !chat.streaming && !!chat.providerId && !!chat.model.trim());
   let live = $derived(chat.streaming);
+  let ctx = $derived(chat.context);
+  let ctxPct = $derived(ctx ? Math.min(100, (ctx.tokens / ctx.limit) * 100) : 0);
+  let ctxMark = $derived(ctx ? Math.min(100, (ctx.compactAt / ctx.limit) * 100) : 0);
   let initial = $derived(chat.agentName.trim().charAt(0).toUpperCase() || "C");
   let tagline = $derived(chat.settings?.agent.profile.split("\n").map((l) => l.trim()).find(Boolean) ?? "");
   let liveParts = $derived(live ? splitThink(live.content) : null);
@@ -127,6 +139,23 @@
         >
           <Icon name="terminal" size={14} />
         </button>
+        {#if ctx}
+          <div
+            class={["ctx", { near: ctx.tokens > ctx.compactAt * 0.8 }]}
+            title={`Contexto estimado: ~${ctx.tokens.toLocaleString()} tokens. Se compacta al pasar ${ctx.compactAt.toLocaleString()} y nunca se mandan más de ${ctx.limit.toLocaleString()}.`}
+          >
+            <span class="mono">~{k(ctx.tokens)} / {k(ctx.limit)}</span>
+            <div class="ctx-bar"><span style:width="{ctxPct}%"></span><i style:left="{ctxMark}%"></i></div>
+          </div>
+        {/if}
+        <button
+          class="btn icon"
+          title="Compactar ahora: resumir el historial viejo"
+          onclick={compactNow}
+          disabled={!!chat.streaming || chat.compacting || !chat.current?.messages.length}
+        >
+          <Icon name={chat.compacting ? "loader" : "compact"} size={14} class={chat.compacting ? "spin" : ""} />
+        </button>
         <button class="btn icon" title="Nombre y perfil del agente" onclick={() => (app.view = "settings")}>
           <Icon name="sliders" size={14} />
         </button>
@@ -169,12 +198,22 @@
         </div>
       {:else}
         {#each chat.current?.messages ?? [] as m, i (i)}
-          {#if m.role === "user"}
+          {#if m.compaction}
+            <details class="msg compaction">
+              <summary>
+                <Icon name="compact" size={13} />
+                Contexto compactado: {m.compaction.messages} mensajes resumidos
+                (~{k(m.compaction.tokensBefore)} → ~{k(m.compaction.tokensAfter)} tokens)
+              </summary>
+              <div class="compaction-body"><Markdown source={m.content} /></div>
+            </details>
+          {:else if m.role === "user"}
             <div class="msg user"><div class="bubble">{m.content}</div></div>
           {:else if m.role === "assistant"}
             {const parts = $derived(splitThink(m.content))}
             {const think = $derived(m.reasoning ?? parts.think)}
             <div class="msg assistant">
+              {#if m.recalled?.length}<RecalledMemories hits={m.recalled} />{/if}
               {#if think}
                 <details class="think">
                   <summary>Razonamiento</summary>
@@ -203,7 +242,11 @@
 
         {#if live}
           {const think = $derived(live.reasoning || liveParts?.think)}
+          {#if live.compacting}
+            <div class="msg compacting faint"><Icon name="loader" size={13} class="spin" /> Compactando el contexto…</div>
+          {/if}
           <div class="msg assistant">
+            {#if live.recalled.length}<RecalledMemories hits={live.recalled} />{/if}
             {#if think}
               <details class="think" open={!liveParts?.answer}>
                 <summary>
@@ -330,6 +373,68 @@
   .btn.on {
     color: var(--accent);
     border-color: var(--accent);
+  }
+  .ctx {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 11px;
+    color: var(--text-faint);
+    min-width: 92px;
+  }
+  .ctx.near {
+    color: var(--warn);
+  }
+  .ctx-bar {
+    position: relative;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--border);
+  }
+  .ctx-bar span {
+    position: absolute;
+    inset: 0 auto 0 0;
+    border-radius: 2px;
+    background: var(--accent);
+  }
+  .ctx.near .ctx-bar span {
+    background: var(--warn);
+  }
+  .ctx-bar i {
+    position: absolute;
+    top: -2px;
+    bottom: -2px;
+    width: 2px;
+    background: var(--text-faint);
+  }
+  .compaction summary {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-faint);
+    cursor: pointer;
+    list-style: none;
+  }
+  .compaction summary::before,
+  .compaction summary::after {
+    content: "";
+    flex: 1;
+    border-top: 1px dashed var(--border-strong);
+  }
+  .compaction-body {
+    margin-top: 8px;
+    padding: 10px 14px;
+    border-radius: var(--radius-sm);
+    border: 1px dashed var(--border-strong);
+    font-size: 13px;
+  }
+  .compacting {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
   }
   .messages {
     flex: 1;

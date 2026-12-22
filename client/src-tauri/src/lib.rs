@@ -239,8 +239,58 @@ async fn ai_set_agent(state: State<'_, AppState>, agent: AgentProfile) -> CmdRes
 }
 
 #[tauri::command]
+async fn ai_set_memory(state: State<'_, AppState>, memory: MemorySettings) -> CmdResult<AiSettings> {
+    state.send(state.http.put(state.url("/ai/memory/settings")?).json(&memory)).await
+}
+
+#[tauri::command]
+async fn list_memory(state: State<'_, AppState>) -> CmdResult<Vec<MemoryItem>> {
+    state.get("/ai/memory").await
+}
+
+#[tauri::command]
+async fn add_memory(state: State<'_, AppState>, text: String) -> CmdResult<MemoryItem> {
+    state.post("/ai/memory", &NewMemory { text }).await
+}
+
+#[tauri::command]
+async fn delete_memory(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.send(state.http.delete(state.url(&format!("/ai/memory/{id}"))?)).await
+}
+
+#[tauri::command]
+async fn search_memory(state: State<'_, AppState>, query: String, limit: Option<usize>) -> CmdResult<Vec<MemoryHit>> {
+    state.post("/ai/memory/search", &MemorySearch { query, limit }).await
+}
+
+#[tauri::command]
+async fn reindex_memory(state: State<'_, AppState>) -> CmdResult<ReindexResult> {
+    state.post("/ai/memory/reindex", &serde_json::json!({})).await
+}
+
+/// Apaga el worker con `sudo poweroff`. La contraseña sólo pasa por acá en
+/// camino al worker: no se guarda ni se loguea.
+#[tauri::command]
+async fn worker_poweroff(state: State<'_, AppState>, password: String) -> CmdResult<()> {
+    let req = PowerOff { password };
+    let res = state.send::<()>(state.http.post(state.url("/system/poweroff")?).json(&req)).await;
+    drop(zeroize::Zeroizing::new(req.password));
+    res
+}
+
+#[tauri::command]
 async fn get_chat(state: State<'_, AppState>) -> CmdResult<Conversation> {
     state.get("/ai/chat").await
+}
+
+#[tauri::command]
+async fn chat_context(state: State<'_, AppState>) -> CmdResult<ContextInfo> {
+    state.get("/ai/chat/context").await
+}
+
+#[tauri::command]
+async fn compact_chat(state: State<'_, AppState>) -> CmdResult<Conversation> {
+    state.post("/ai/chat/compact", &serde_json::json!({})).await
 }
 
 #[tauri::command]
@@ -425,8 +475,17 @@ pub fn run() {
             ai_set_defaults,
             ai_models,
             ai_set_agent,
+            ai_set_memory,
+            list_memory,
+            add_memory,
+            delete_memory,
+            search_memory,
+            reindex_memory,
+            worker_poweroff,
             get_chat,
             clear_chat,
+            chat_context,
+            compact_chat,
             chat_send,
             chat_cancel,
             ai_set_tools,

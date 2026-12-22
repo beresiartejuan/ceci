@@ -472,6 +472,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-opener",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -502,6 +503,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "walkdir",
+ "zeroize",
 ]
 
 [[package]]

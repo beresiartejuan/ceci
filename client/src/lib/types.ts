@@ -148,7 +148,33 @@ export interface AiSettings {
   providers: AiProviderInfo[];
   defaultProvider: string | null;
   agent: AgentProfile;
+  memory: MemorySettings;
   tools: ToolSettings;
+}
+
+/** Memoria semántica del agente (embeddings en el worker). */
+export interface MemorySettings {
+  enabled: boolean;
+  providerId: string | null;
+  model: string;
+  autoRecall: boolean;
+  recallK: number;
+  minScore: number;
+}
+
+export interface MemoryItem {
+  id: string;
+  text: string;
+  source: "agent" | "user";
+  createdAt: number;
+  updatedAt: number;
+  model: string;
+}
+
+export interface MemoryHit {
+  id: string;
+  text: string;
+  score: number;
 }
 
 /** Identidad del agente principal (el único chat). */
@@ -156,8 +182,10 @@ export interface AgentProfile {
   name: string;
   /** Personalidad, rol e instrucciones. */
   profile: string;
-  /** Cuántos mensajes recientes recibe el modelo. */
-  historyLimit: number;
+  /** Tokens máximos de contexto por pedido. */
+  contextLimit: number;
+  /** A partir de cuántos tokens se compacta el historial. */
+  compactAt: number;
 }
 
 export interface ToolSettings {
@@ -206,6 +234,8 @@ export interface ToolCallRecord {
   cwd?: string | null;
   decision?: ToolDecision | null;
   result?: CommandResult | null;
+  /** Resultado de herramientas de memoria. */
+  output?: string | null;
 }
 
 export interface CommandEvaluation {
@@ -228,6 +258,22 @@ export interface ChatMessage {
   incomplete: boolean;
   error?: string | null;
   toolCalls?: ToolCallRecord[];
+  /** Recuerdos que recibió el modelo antes de responder. */
+  recalled?: MemoryHit[];
+  /** Si está, el mensaje es el resumen de todo lo anterior. */
+  compaction?: CompactionInfo | null;
+}
+
+export interface CompactionInfo {
+  messages: number;
+  tokensBefore: number;
+  tokensAfter: number;
+}
+
+export interface ContextInfo {
+  tokens: number;
+  limit: number;
+  compactAt: number;
 }
 
 /** El chat principal (hay uno solo, guardado en el worker). */
@@ -241,6 +287,10 @@ export interface Conversation {
 export type ChatStreamEvent =
   | { type: "delta"; content: string }
   | { type: "reasoning"; content: string }
+  | { type: "context"; info: ContextInfo }
+  | { type: "compacting" }
+  | { type: "compacted"; index: number; message: ChatMessage }
+  | { type: "recalled"; hits: MemoryHit[] }
   | { type: "toolCall"; call: ToolCallRecord }
   | { type: "approvalRequired"; approvalId: string; call: ToolCallRecord }
   | { type: "stepDone"; message: ChatMessage }

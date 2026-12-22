@@ -263,11 +263,16 @@ pub struct AiSettings {
     #[serde(default)]
     pub agent: AgentProfile,
     #[serde(default)]
+    pub memory: MemorySettings,
+    #[serde(default)]
     pub tools: ToolSettings,
 }
 
 pub const DEFAULT_AGENT_NAME: &str = "Ceci";
-pub const DEFAULT_HISTORY_LIMIT: usize = 40;
+/// Tope de tokens que recibe el modelo en cada pedido.
+pub const DEFAULT_CONTEXT_LIMIT: usize = 400_000;
+/// Al pasar este tamaño, el historial viejo se resume (compactación).
+pub const DEFAULT_COMPACT_AT: usize = 120_000;
 
 /// Identidad del agente principal: el único chat de Ceci.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -278,22 +283,148 @@ pub struct AgentProfile {
     /// Personalidad, rol e instrucciones: va en el mensaje de sistema.
     #[serde(default)]
     pub profile: String,
-    /// Cuántos mensajes recientes del historial recibe el modelo.
-    #[serde(default = "default_history_limit")]
-    pub history_limit: usize,
+    /// Tokens máximos de contexto (estimados) por pedido.
+    #[serde(default = "default_context_limit")]
+    pub context_limit: usize,
+    /// Tamaño de contexto a partir del cual se compacta el historial.
+    #[serde(default = "default_compact_at")]
+    pub compact_at: usize,
 }
 
 fn default_agent_name() -> String {
     DEFAULT_AGENT_NAME.into()
 }
 
-fn default_history_limit() -> usize {
-    DEFAULT_HISTORY_LIMIT
+fn default_context_limit() -> usize {
+    DEFAULT_CONTEXT_LIMIT
+}
+
+fn default_compact_at() -> usize {
+    DEFAULT_COMPACT_AT
 }
 
 impl Default for AgentProfile {
     fn default() -> Self {
-        Self { name: default_agent_name(), profile: String::new(), history_limit: DEFAULT_HISTORY_LIMIT }
+        Self {
+            name: default_agent_name(),
+            profile: String::new(),
+            context_limit: DEFAULT_CONTEXT_LIMIT,
+            compact_at: DEFAULT_COMPACT_AT,
+        }
+    }
+}
+
+pub const DEFAULT_EMBEDDING_MODEL: &str = "embeddinggemma:300m";
+
+/// Memoria semántica del agente: recuerdos con embeddings, guardados en el worker.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Proveedor que sirve `/embeddings` (por ejemplo Ollama en el worker).
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default = "default_embedding_model")]
+    pub model: String,
+    /// Buscar recuerdos relevantes antes de cada respuesta.
+    #[serde(default = "yes")]
+    pub auto_recall: bool,
+    /// Cuántos recuerdos como máximo se le dan al modelo.
+    #[serde(default = "default_recall_k")]
+    pub recall_k: usize,
+    /// Similitud mínima (coseno, 0-1) para considerar relevante un recuerdo.
+    #[serde(default = "default_min_score")]
+    pub min_score: f32,
+}
+
+fn default_embedding_model() -> String {
+    DEFAULT_EMBEDDING_MODEL.into()
+}
+fn yes() -> bool {
+    true
+}
+fn default_recall_k() -> usize {
+    5
+}
+/// Calibrado con embeddinggemma: lo relevante da ~0.3-0.5 contra una
+/// consulta y lo que no tiene que ver, menos de ~0.3.
+fn default_min_score() -> f32 {
+    0.3
+}
+
+impl Default for MemorySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider_id: None,
+            model: default_embedding_model(),
+            auto_recall: true,
+            recall_k: default_recall_k(),
+            min_score: default_min_score(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemorySource {
+    /// La guardó el agente con la herramienta `remember`.
+    Agent,
+    /// La cargaste vos desde Ajustes.
+    User,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryItem {
+    pub id: String,
+    pub text: String,
+    pub source: MemorySource,
+    pub created_at: u64,
+    pub updated_at: u64,
+    /// Modelo de embeddings con el que se indexó.
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryHit {
+    pub id: String,
+    pub text: String,
+    pub score: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewMemory {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySearch {
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReindexResult {
+    pub count: usize,
+}
+
+/// Pedido de apagado. La contraseña de sudo sólo viaja en este pedido:
+/// no se guarda ni se muestra en logs.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PowerOff {
+    pub password: String,
+}
+
+impl std::fmt::Debug for PowerOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PowerOff { password: <oculta> }")
     }
 }
 
@@ -417,6 +548,9 @@ pub struct ToolCallRecord {
     pub decision: Option<ToolDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<CommandResult>,
+    /// Resultado de herramientas que no son comandos (memoria).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -477,6 +611,32 @@ pub struct ChatMessage {
     /// Herramientas que pidió el modelo en este paso (con decisión y resultado).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCallRecord>,
+    /// Recuerdos que se le dieron al modelo antes de responder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recalled: Vec<MemoryHit>,
+    /// Si está, este mensaje (rol `system`) es el resumen de todo lo
+    /// anterior: el modelo recibe el resumen y lo que sigue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionInfo {
+    /// Mensajes que se resumieron en esta compactación.
+    pub messages: usize,
+    /// Tokens estimados del contexto antes y después de compactar.
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+}
+
+/// Tamaño estimado del contexto del agente principal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextInfo {
+    pub tokens: usize,
+    pub limit: usize,
+    pub compact_at: usize,
 }
 
 /// El chat principal (hay uno solo, guardado en el worker).
@@ -514,6 +674,14 @@ pub enum ChatStreamEvent {
     Reasoning { content: String },
     /// La IA pidió (o se actualizó) una herramienta: decisión, resultado…
     ToolCall { call: ToolCallRecord },
+    /// Tamaño del contexto que se le manda al modelo en este paso.
+    Context { info: ContextInfo },
+    /// Empezó una compactación del historial.
+    Compacting,
+    /// El resumen quedó guardado en `index` del historial.
+    Compacted { index: usize, message: ChatMessage },
+    /// Recuerdos encontrados para esta respuesta (antes del primer texto).
+    Recalled { hits: Vec<MemoryHit> },
     /// Hace falta que el usuario apruebe o rechace el comando.
     ApprovalRequired { approval_id: String, call: ToolCallRecord },
     /// Terminó un paso intermedio (texto + herramientas); sigue otro.

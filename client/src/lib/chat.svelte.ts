@@ -4,7 +4,15 @@
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { errorMessage } from "./format";
-import type { AiSettings, ChatMessage, ChatStreamPayload, Conversation, ToolCallRecord } from "./types";
+import type {
+  AiSettings,
+  ChatMessage,
+  ChatStreamPayload,
+  ContextInfo,
+  Conversation,
+  MemoryHit,
+  ToolCallRecord,
+} from "./types";
 
 interface Streaming {
   requestId: string;
@@ -14,6 +22,10 @@ interface Streaming {
   calls: ToolCallRecord[];
   /** callId → approvalId de los comandos esperando tu respuesta. */
   approvals: Record<string, string>;
+  /** Recuerdos que se le dieron al modelo (hasta que se guarde el primer paso). */
+  recalled: MemoryHit[];
+  /** Se está resumiendo el historial. */
+  compacting: boolean;
 }
 
 class ChatStore {
@@ -25,6 +37,9 @@ class ChatStore {
   modelsLoading = $state(false);
   modelsError = $state<string | null>(null);
   streaming = $state<Streaming | null>(null);
+  /** Tamaño estimado del contexto que recibe el modelo. */
+  context = $state<ContextInfo | null>(null);
+  compacting = $state(false);
   error = $state<string | null>(null);
   /** Permitir comandos en los mensajes que se envíen (si están habilitados). */
   allowTools = $state(true);
@@ -58,6 +73,7 @@ class ChatStore {
     try {
       this.current = await api.getChat();
       this.pickModel();
+      this.loadContext();
     } catch (e) {
       this.error = errorMessage(e);
     }
@@ -107,11 +123,32 @@ class ChatStore {
     }
   }
 
+  async loadContext() {
+    try {
+      this.context = await api.chatContext();
+    } catch {
+      /* no es crítico */
+    }
+  }
+
+  /** Resume ya el historial viejo (sin esperar al umbral). */
+  async compactNow() {
+    if (this.streaming || this.compacting) return;
+    this.compacting = true;
+    try {
+      this.current = await api.compactChat();
+      await this.loadContext();
+    } finally {
+      this.compacting = false;
+    }
+  }
+
   /** Borra el historial (en el worker). */
   async clear() {
     if (this.streaming) return;
     await api.clearChat();
     if (this.current) this.current.messages = [];
+    this.loadContext();
   }
 
   /** Devuelve false si no se pudo enviar (para no perder el texto). */
@@ -126,7 +163,7 @@ class ChatStore {
       conv.messages.push(userMsg);
 
       const requestId = crypto.randomUUID();
-      this.streaming = { requestId, content: "", reasoning: "", calls: [], approvals: {} };
+      this.streaming = { requestId, content: "", reasoning: "", calls: [], approvals: {}, recalled: [], compacting: false };
       try {
         await api.chatSend(requestId, {
           content,
@@ -186,6 +223,20 @@ class ChatStore {
       case "reasoning":
         s.reasoning += ev.content;
         break;
+      case "context":
+        this.context = ev.info;
+        s.compacting = false;
+        break;
+      case "compacting":
+        s.compacting = true;
+        break;
+      case "compacted":
+        s.compacting = false;
+        this.current?.messages.splice(ev.index, 0, ev.message);
+        break;
+      case "recalled":
+        s.recalled = ev.hits;
+        break;
       case "toolCall":
         this.upsertCall(s, ev.call);
         if (ev.call.decision?.by !== "pending") delete s.approvals[ev.call.id];
@@ -201,10 +252,12 @@ class ChatStore {
         s.reasoning = "";
         s.calls = [];
         s.approvals = {};
+        s.recalled = [];
         break;
       case "done":
         this.current?.messages.push(ev.message);
         this.streaming = null;
+        this.loadContext();
         break;
       case "error":
         this.error = ev.error;

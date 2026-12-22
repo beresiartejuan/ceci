@@ -93,6 +93,67 @@ pub async fn list_models(http: &reqwest::Client, provider: &ProviderConfig, quer
     Ok(ids)
 }
 
+/// Respuesta completa (sin streaming) para tareas internas como resumir.
+pub async fn complete(http: &reqwest::Client, provider: &ProviderConfig, model: &str, messages: &[Value]) -> Result<String> {
+    let body = json!({ "model": model, "messages": messages, "stream": false, "temperature": 0.2 });
+    let res = request(http, reqwest::Method::POST, provider, "chat/completions")
+        .json(&body)
+        .timeout(Duration::from_secs(600))
+        .send()
+        .await
+        .map_err(|e| describe(e, provider))?;
+    let body: Value = check(res).await?.json().await?;
+    let content = body
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("respuesta sin contenido: {}", body.to_string().chars().take(300).collect::<String>()))?;
+    // Algunos modelos mandan el razonamiento inline.
+    let text = match (content.find("<think>"), content.find("</think>")) {
+        (Some(_), Some(end)) => &content[end + "</think>".len()..],
+        _ => content,
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("el modelo devolvió una respuesta vacía");
+    }
+    Ok(text.to_string())
+}
+
+/// Embeddings vía `POST {baseUrl}/embeddings` (formato OpenAI; Ollama lo sirve en `/v1`).
+pub async fn embed(http: &reqwest::Client, provider: &ProviderConfig, model: &str, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let res = request(http, reqwest::Method::POST, provider, "embeddings")
+        .json(&json!({ "model": model, "input": inputs }))
+        .timeout(Duration::from_secs(120))
+        .send()
+        .await
+        .map_err(|e| describe(e, provider))?;
+    let body: Value = check(res).await?.json().await?;
+    let mut data: Vec<(usize, Vec<f32>)> = body
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("respuesta de embeddings sin `data`"))?
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let index = d.get("index").and_then(Value::as_u64).map_or(i, |x| x as usize);
+            let v = d
+                .get("embedding")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_f64).map(|x| x as f32).collect())
+                .unwrap_or_default();
+            (index, v)
+        })
+        .collect();
+    data.sort_by_key(|(i, _)| *i);
+    if data.len() != inputs.len() || data.iter().any(|(_, v)| v.is_empty()) {
+        bail!("el proveedor devolvió {} embeddings para {} textos", data.len(), inputs.len());
+    }
+    Ok(data.into_iter().map(|(_, v)| v).collect())
+}
+
 /// Definición de la herramienta `run_command` (formato OpenAI).
 pub fn run_command_tool() -> Value {
     json!([{
@@ -115,8 +176,58 @@ pub fn run_command_tool() -> Value {
     }])
 }
 
+/// Herramientas de la memoria semántica (formato OpenAI).
+pub fn memory_tools() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "remember",
+                "description": "Save one durable fact to long-term memory for future conversations (user preferences, \
+                                project details, machine setup, decisions). One self-contained sentence. Never store secrets. \
+                                A new fact that is very similar to an existing one replaces it.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "text": { "type": "string", "description": "The fact to remember." } },
+                    "required": ["text"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "recall",
+                "description": "Semantic search in long-term memory. Returns matching memories with their id and similarity.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "What to look for, in natural language." },
+                        "limit": { "type": "integer", "description": "Maximum results (default 5, max 20)." }
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "forget",
+                "description": "Delete a memory that is wrong or outdated, by its id (shown as [id] in recalled memories).",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "id": { "type": "string", "description": "The memory id." } },
+                    "required": ["id"]
+                }
+            }
+        }
+    ])
+}
+
 /// Lo que ve el modelo como resultado de una herramienta.
 pub fn tool_result_text(call: &ToolCallRecord) -> String {
+    if let Some(o) = &call.output {
+        return o.clone();
+    }
     if let Some(r) = &call.result {
         return crate::exec::result_for_model(r);
     }
@@ -243,6 +354,7 @@ impl ToolCallAccumulator {
                 cwd: None,
                 decision: None,
                 result: None,
+                output: None,
             })
             .collect()
     }
@@ -368,6 +480,8 @@ mod tests {
             incomplete: false,
             error: None,
             tool_calls: vec![],
+            recalled: vec![],
+            compaction: None,
         };
         let out = build_messages(Some("sé breve"), &[msg(ChatRole::User, "hola"), msg(ChatRole::Assistant, "")]);
         assert_eq!(out.len(), 2);

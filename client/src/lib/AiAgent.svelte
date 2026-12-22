@@ -29,7 +29,8 @@
         api.aiSetAgent({
           name: form!.name.trim(),
           profile: form!.profile.trim(),
-          historyLimit: Number(form!.historyLimit),
+          contextLimit: Number(form!.contextLimit),
+          compactAt: Number(form!.compactAt),
         }),
       "Perfil del agente guardado",
     );
@@ -63,11 +64,20 @@
           <span>Nombre</span>
           <input class="input" bind:value={form.name} maxlength="40" placeholder="Ceci" />
         </label>
-        <label class="limit">
-          <span>Historial que recibe</span>
+      </div>
+      <div class="limits">
+        <label>
+          <span>Límite de contexto</span>
           <div class="unit">
-            <input class="input mono" type="number" min="2" max="500" bind:value={form.historyLimit} />
-            <span class="faint">mensajes</span>
+            <input class="input mono" type="number" min="8000" max="2000000" step="1000" bind:value={form.contextLimit} />
+            <span class="faint">tokens</span>
+          </div>
+        </label>
+        <label>
+          <span>Compactar al llegar a</span>
+          <div class="unit">
+            <input class="input mono" type="number" min="4000" step="1000" bind:value={form.compactAt} />
+            <span class="faint">tokens</span>
           </div>
         </label>
       </div>
@@ -76,11 +86,16 @@
         <textarea class="input area" rows="6" bind:value={form.profile} placeholder={EXAMPLE}></textarea>
       </label>
       <p class="faint small">
-        El historial completo queda guardado en el worker; al modelo sólo se le mandan los últimos mensajes para no
-        pasarse de contexto ni de costo. Si la IA puede ejecutar comandos, sus instrucciones se agregan después del perfil.
+        El historial completo queda guardado en el worker. Cuando el contexto pasa el umbral, el modelo resume la parte
+        vieja y conserva literal lo más reciente (≈ un cuarto del umbral); nunca se le mandan más tokens que el límite
+        (si hace falta se descartan los mensajes más viejos). Los tokens se estiman (≈ 3 caracteres por token, de más).
+        Si la IA puede ejecutar comandos, sus instrucciones se agregan después del perfil.
       </p>
     </div>
 
+    {#if Number(form.compactAt) >= Number(form.contextLimit)}
+      <p class="warn small">La compactación tiene que empezar antes del límite de contexto.</p>
+    {/if}
     <div class="actions">
       <button class="btn" onclick={() => (form = saved ? { ...saved } : form)} disabled={!dirty || saving}>
         Descartar
@@ -156,7 +171,12 @@
     gap: 6px;
   }
   .unit input {
-    width: 80px;
+    width: 130px;
+  }
+  .limits {
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
   }
   .area {
     height: auto;
@@ -164,6 +184,10 @@
     resize: vertical;
     font-family: inherit;
     line-height: 1.5;
+  }
+  .warn {
+    color: var(--warn);
+    margin-top: 10px;
   }
   .actions {
     display: flex;

@@ -9,6 +9,9 @@
   import Chat from "$lib/Chat.svelte";
   import JobsPanel from "$lib/JobsPanel.svelte";
   import { chat } from "$lib/chat.svelte";
+  import PowerOffDialog from "$lib/PowerOffDialog.svelte";
+
+  let showPowerOff = $state(false);
 
   onMount(() => {
     app.init();
@@ -51,6 +54,14 @@
       <div class="conn">
         <span class={["dot", { on: app.connected, off: app.connected === false }]}></span>
         <strong>{app.status?.hostname ?? "worker"}</strong>
+        <button
+          class="btn ghost sm icon power"
+          title="Apagar el worker"
+          onclick={() => (showPowerOff = true)}
+          disabled={!app.connected}
+        >
+          <Icon name="power" size={13} />
+        </button>
       </div>
       <div class="faint mono small" title={app.settings?.workerUrl}>{host}</div>
       <div class="small">
@@ -68,6 +79,8 @@
       </div>
     </div>
   </aside>
+
+  {#if showPowerOff}<PowerOffDialog onclose={() => (showPowerOff = false)} />{/if}
 
   <main class={{ full: app.view === "chat" }}>
     {#if !app.settings?.workerUrl && app.view !== "settings"}
@@ -176,6 +189,15 @@
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+  .conn strong {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .power:hover:not(:disabled) {
+    color: var(--danger);
   }
   .dot {
     width: 8px;
