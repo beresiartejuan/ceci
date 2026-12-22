@@ -1,9 +1,12 @@
 //! ceci-worker: API HTTP + SSE que sólo escucha en la interfaz de Tailscale.
 
+mod agent;
 mod ai;
 mod chats;
 mod cmd;
 mod config;
+mod decisions;
+mod exec;
 mod files;
 mod gh;
 mod jobs;
@@ -41,6 +44,8 @@ struct AppState {
     http: reqwest::Client,
     /// Conversaciones con una respuesta en curso.
     generating: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Comandos esperando que el usuario los apruebe.
+    approvals: agent::Approvals,
 }
 
 impl AppState {
@@ -239,7 +244,8 @@ fn ai_settings_of(cfg: &config::FileConfig) -> AiSettings {
     AiSettings {
         providers: cfg.ai.providers.iter().map(config::ProviderConfig::info).collect(),
         default_provider: cfg.ai.default_provider.clone(),
-        system_prompt: cfg.ai.system_prompt.clone(),
+        agent: cfg.ai.agent.clone(),
+        tools: cfg.ai.tools.clone(),
     }
 }
 
@@ -325,9 +331,62 @@ async fn ai_set_defaults(State(st): State<AppState>, Json(d): Json<AiDefaults>) 
             }
         }
         cfg.ai.default_provider = d.default_provider;
-        cfg.ai.system_prompt = d.system_prompt.filter(|s| !s.trim().is_empty());
         Ok(())
     })
+}
+
+async fn ai_set_tools(State(st): State<AppState>, Json(t): Json<ToolSettings>) -> ApiResult<AiSettings> {
+    if t.trust_level >= TRUST_LEVELS {
+        return Err(AppError::bad(format!("el nivel de confianza va de 0 a {}", TRUST_LEVELS - 1)));
+    }
+    if !(5..=600).contains(&t.timeout_secs) {
+        return Err(AppError::bad("el tiempo máximo tiene que estar entre 5 y 600 segundos"));
+    }
+    if let Some(cwd) = t.default_cwd.as_deref().filter(|c| !c.trim().is_empty()) {
+        exec::resolve_cwd(Some(cwd), None).map_err(|e| AppError::bad(format!("{e:#}")))?;
+    }
+    update_config(&st, |cfg| {
+        if let Some(id) = &t.decision_provider_id {
+            if cfg.ai.provider(id).is_none() {
+                return Err(AppError::bad(format!("no existe el proveedor {id}")));
+            }
+        }
+        cfg.ai.tools = ToolSettings {
+            decision_model: t.decision_model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()),
+            default_cwd: t.default_cwd.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()),
+            ..t
+        };
+        Ok(())
+    })
+}
+
+/// Prueba el juez con un comando, sin ejecutarlo.
+async fn ai_evaluate_command(State(st): State<AppState>, Json(req): Json<EvaluateCommand>) -> ApiResult<CommandEvaluation> {
+    let command = req.command.trim();
+    if command.is_empty() {
+        return Err(AppError::bad("escribí un comando"));
+    }
+    let ai_cfg = st.config.read().unwrap().ai.clone();
+    let provider = ai_cfg.tools.decision_provider_id.as_deref().and_then(|id| ai_cfg.provider(id));
+    let cwd = exec::resolve_cwd(None, ai_cfg.tools.default_cwd.as_deref()).map(|p| p.display().to_string()).unwrap_or_default();
+    let (verdict, rule, risk, error) =
+        agent::evaluate(&st.http, &ai_cfg.tools, provider, command, &cwd, req.request.as_deref()).await;
+    Ok(Json(CommandEvaluation {
+        auto_approve: verdict.auto_approve,
+        reason: verdict.reason,
+        rule: rule.map(str::to_string),
+        risk,
+        error,
+    }))
+}
+
+async fn ai_answer_approval(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(a): Json<ApprovalAnswer>,
+) -> Result<StatusCode, AppError> {
+    agent::answer(&st.approvals, &id, a.approve).map_err(|e| AppError(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn provider_of(st: &AppState, id: &str) -> Result<config::ProviderConfig, AppError> {
@@ -336,60 +395,52 @@ fn provider_of(st: &AppState, id: &str) -> Result<config::ProviderConfig, AppErr
 
 async fn ai_models(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Vec<String>> {
     let provider = provider_of(&st, &id)?;
-    Ok(Json(ai::list_models(&st.http, &provider).await.map_err(|e| AppError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?))
+    Ok(Json(ai::list_models(&st.http, &provider, &[]).await.map_err(|e| AppError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?))
 }
 
-async fn list_conversations() -> ApiResult<Vec<ConversationSummary>> {
-    Ok(Json(tokio::task::spawn_blocking(chats::list).await.unwrap_or_default()))
+/// Modelos de decisión del proveedor (los que sirve la Decisions API).
+async fn ai_decision_models(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Vec<String>> {
+    let provider = provider_of(&st, &id)?;
+    let models = ai::list_models(&st.http, &provider, &[("output_modalities", "decisions")])
+        .await
+        .map_err(|e| AppError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    Ok(Json(models))
 }
 
-async fn create_conversation(State(st): State<AppState>, Json(req): Json<NewConversation>) -> ApiResult<Conversation> {
-    let ai = st.config.read().unwrap().ai.clone();
-    let provider_id = req.provider_id.or(ai.default_provider.clone());
-    let model = req.model.or_else(|| provider_id.as_deref().and_then(|p| ai.provider(p)).and_then(|p| p.default_model.clone()));
-    let now = chats::now();
-    let conv = Conversation {
-        id: chats::new_id(),
-        title: chats::DEFAULT_TITLE.into(),
-        created_at: now,
-        updated_at: now,
-        provider_id,
-        model,
-        system_prompt: None,
-        messages: Vec::new(),
-    };
-    chats::save(&conv)?;
+/// Clave de `generating` del chat principal.
+const MAIN_CHAT: &str = "main";
+
+async fn ai_set_agent(State(st): State<AppState>, Json(mut a): Json<AgentProfile>) -> ApiResult<AiSettings> {
+    a.name = a.name.trim().to_string();
+    if a.name.is_empty() {
+        a.name = DEFAULT_AGENT_NAME.into();
+    }
+    if a.name.chars().count() > 40 {
+        return Err(AppError::bad("el nombre puede tener hasta 40 caracteres"));
+    }
+    a.profile = a.profile.trim().to_string();
+    if !(2..=500).contains(&a.history_limit) {
+        return Err(AppError::bad("el historial tiene que estar entre 2 y 500 mensajes"));
+    }
+    update_config(&st, |cfg| {
+        cfg.ai.agent = a;
+        Ok(())
+    })
+}
+
+async fn get_chat() -> ApiResult<Conversation> {
+    let conv = tokio::task::spawn_blocking(chats::load).await.map_err(|e| anyhow!("{e}"))??;
     Ok(Json(conv))
 }
 
-async fn get_conversation(Path(id): Path<String>) -> ApiResult<Conversation> {
-    Ok(Json(chats::load(&id).map_err(|e| AppError(StatusCode::NOT_FOUND, format!("{e:#}")))?))
-}
-
-async fn update_conversation(Path(id): Path<String>, Json(u): Json<ConversationUpdate>) -> ApiResult<Conversation> {
-    let mut conv = chats::load(&id).map_err(|e| AppError(StatusCode::NOT_FOUND, format!("{e:#}")))?;
-    if let Some(t) = u.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
-        conv.title = t;
+/// Borra el historial del chat principal.
+async fn clear_chat(State(st): State<AppState>) -> Result<StatusCode, AppError> {
+    if st.generating.lock().unwrap().contains(MAIN_CHAT) {
+        return Err(AppError(StatusCode::CONFLICT, "hay una respuesta en curso".into()));
     }
-    if u.provider_id.is_some() {
-        conv.provider_id = u.provider_id;
-    }
-    if u.model.is_some() {
-        conv.model = u.model;
-    }
-    if let Some(sp) = u.system_prompt {
-        conv.system_prompt = Some(sp).filter(|s| !s.trim().is_empty());
-    }
-    conv.updated_at = chats::now();
-    chats::save(&conv)?;
-    Ok(Json(conv))
-}
-
-async fn delete_conversation(State(st): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, AppError> {
-    if st.generating.lock().unwrap().contains(&id) {
-        return Err(AppError(StatusCode::CONFLICT, "hay una respuesta en curso en esta conversación".into()));
-    }
-    chats::delete(&id).map_err(|e| AppError(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    // Se conserva el último proveedor y modelo usados.
+    let conv = chats::load().unwrap_or_default();
+    chats::save(&Conversation { updated_at: chats::now(), messages: Vec::new(), ..conv })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -403,7 +454,6 @@ impl Drop for GeneratingGuard {
 
 async fn send_message(
     State(st): State<AppState>,
-    Path(id): Path<String>,
     Json(req): Json<SendMessage>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AppError> {
     let content = req.content.trim().to_string();
@@ -415,18 +465,13 @@ async fn send_message(
         return Err(AppError::bad("elegí un modelo"));
     }
     let provider = provider_of(&st, &req.provider_id)?;
-    let global_prompt = st.config.read().unwrap().ai.system_prompt.clone();
-    let mut conv = chats::load(&id).map_err(|e| AppError(StatusCode::NOT_FOUND, format!("{e:#}")))?;
-
-    if !st.generating.lock().unwrap().insert(id.clone()) {
-        return Err(AppError(StatusCode::CONFLICT, "ya hay una respuesta en curso en esta conversación".into()));
+    if !st.generating.lock().unwrap().insert(MAIN_CHAT.to_string()) {
+        return Err(AppError(StatusCode::CONFLICT, "ya hay una respuesta en curso".into()));
     }
-    let guard = GeneratingGuard(st.generating.clone(), id.clone());
+    let guard = GeneratingGuard(st.generating.clone(), MAIN_CHAT.to_string());
+    let mut conv = chats::load()?;
 
     let now = chats::now();
-    if conv.messages.is_empty() && conv.title == chats::DEFAULT_TITLE {
-        conv.title = chats::title_from(&content);
-    }
     conv.messages.push(ChatMessage {
         role: ChatRole::User,
         content,
@@ -436,83 +481,36 @@ async fn send_message(
         model: None,
         incomplete: false,
         error: None,
+        tool_calls: vec![],
     });
     conv.provider_id = Some(provider.id.clone());
     conv.model = Some(model.clone());
     conv.updated_at = now;
     chats::save(&conv)?;
 
-    let system_prompt = conv.system_prompt.clone().or(global_prompt);
-    let messages = ai::build_messages(system_prompt.as_deref(), &conv.messages);
+    let ai_cfg = st.config.read().unwrap().ai.clone();
+    let tools = Some(ai_cfg.tools.clone()).filter(|t| req.allow_tools && t.enabled);
+    let system_prompt = agent::system_prompt(&ai_cfg.agent, tools.as_ref());
+    let history = chats::recent(&conv.messages, ai_cfg.agent.history_limit);
+    let messages = ai::build_messages(Some(&system_prompt), history);
+    let decision_provider =
+        ai_cfg.tools.decision_provider_id.as_deref().and_then(|id| ai_cfg.provider(id)).cloned();
+    let user_request = conv.messages.last().map(|m| m.content.clone()).unwrap_or_default();
     let (tx, rx) = mpsc::channel::<ChatStreamEvent>(256);
-    let http = st.http.clone();
-    let temperature = req.temperature;
-
+    let turn = agent::Turn {
+        http: st.http.clone(),
+        provider,
+        model,
+        temperature: req.temperature,
+        messages,
+        tools,
+        decision_provider,
+        user_request,
+        approvals: st.approvals.clone(),
+    };
     tokio::spawn(async move {
         let _guard = guard;
-        let mut content = String::new();
-        let mut reasoning = String::new();
-        const CANCELLED: &str = "cancelado";
-
-        let outcome: anyhow::Result<()> = async {
-            let res = ai::start_chat(&http, &provider, &model, messages, temperature).await?;
-            let mut stream = res.bytes_stream();
-            let mut parser = ai::SseParser::default();
-            loop {
-                let chunk = tokio::select! {
-                    c = stream.next() => c,
-                    _ = tx.closed() => anyhow::bail!(CANCELLED),
-                };
-                let Some(chunk) = chunk else { return Ok(()) };
-                for piece in parser.push(&chunk?)? {
-                    let ev = match piece {
-                        ai::Piece::Done => return Ok(()),
-                        ai::Piece::Content(c) => {
-                            content.push_str(&c);
-                            ChatStreamEvent::Delta { content: c }
-                        }
-                        ai::Piece::Reasoning(r) => {
-                            reasoning.push_str(&r);
-                            ChatStreamEvent::Reasoning { content: r }
-                        }
-                    };
-                    if tx.send(ev).await.is_err() {
-                        anyhow::bail!(CANCELLED);
-                    }
-                }
-            }
-        }
-        .await;
-
-        let cancelled = outcome.as_ref().is_err_and(|e| e.to_string() == CANCELLED);
-        if let Err(e) = &outcome {
-            tracing::warn!("chat {}: {e:#}", conv.id);
-        }
-        if cancelled && content.is_empty() {
-            return; // nada que guardar
-        }
-        let message = ChatMessage {
-            role: ChatRole::Assistant,
-            content,
-            reasoning: Some(reasoning).filter(|r| !r.is_empty()),
-            created_at: chats::now(),
-            provider_id: Some(provider.id.clone()),
-            model: Some(model),
-            incomplete: outcome.is_err(),
-            error: outcome.err().filter(|_| !cancelled).map(|e| format!("{e:#}")),
-        };
-        // Releemos por si la conversación cambió (título, prompt) mientras tanto.
-        match chats::load(&conv.id) {
-            Ok(mut fresh) => {
-                fresh.messages.push(message.clone());
-                fresh.updated_at = chats::now();
-                if let Err(e) = chats::save(&fresh) {
-                    tracing::warn!("no se pudo guardar la conversación {}: {e:#}", conv.id);
-                }
-            }
-            Err(e) => tracing::warn!("la conversación {} desapareció: {e:#}", conv.id),
-        }
-        let _ = tx.send(ChatStreamEvent::Done { message }).await;
+        agent::run(turn, tx).await;
     });
 
     let stream = ReceiverStream::new(rx).filter_map(|ev| Some(Ok(Event::default().json_data(ev).ok()?)));
@@ -560,6 +558,7 @@ async fn main() -> anyhow::Result<()> {
         events,
         http: ai::http_client(),
         generating: Default::default(),
+        approvals: Default::default(),
     };
 
     let app = Router::new()
@@ -581,12 +580,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/ai/providers", put(ai_upsert_provider))
         .route("/api/ai/providers/{id}", delete(ai_delete_provider))
         .route("/api/ai/providers/{id}/models", get(ai_models))
-        .route("/api/ai/conversations", get(list_conversations).post(create_conversation))
-        .route(
-            "/api/ai/conversations/{id}",
-            get(get_conversation).patch(update_conversation).delete(delete_conversation),
-        )
-        .route("/api/ai/conversations/{id}/messages", post(send_message))
+        .route("/api/ai/providers/{id}/decision-models", get(ai_decision_models))
+        .route("/api/ai/agent", put(ai_set_agent))
+        .route("/api/ai/chat", get(get_chat).delete(clear_chat))
+        .route("/api/ai/chat/messages", post(send_message))
+        .route("/api/ai/tools", put(ai_set_tools))
+        .route("/api/ai/tools/evaluate", post(ai_evaluate_command))
+        .route("/api/ai/approvals/{id}", post(ai_answer_approval))
         .route("/api/jobs", get(list_jobs))
         .route("/api/events", get(sse_events))
         .with_state(state);

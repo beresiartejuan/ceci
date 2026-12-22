@@ -209,40 +209,49 @@ async fn ai_set_defaults(state: State<'_, AppState>, defaults: AiDefaults) -> Cm
 }
 
 #[tauri::command]
+async fn ai_decision_models(state: State<'_, AppState>, provider_id: String) -> CmdResult<Vec<String>> {
+    state.get(&format!("/ai/providers/{provider_id}/decision-models")).await
+}
+
+#[tauri::command]
+async fn ai_set_tools(state: State<'_, AppState>, tools: ToolSettings) -> CmdResult<AiSettings> {
+    state.send(state.http.put(state.url("/ai/tools")?).json(&tools)).await
+}
+
+#[tauri::command]
+async fn ai_evaluate_command(state: State<'_, AppState>, request: EvaluateCommand) -> CmdResult<CommandEvaluation> {
+    state.post("/ai/tools/evaluate", &request).await
+}
+
+#[tauri::command]
+async fn ai_answer_approval(state: State<'_, AppState>, id: String, approve: bool) -> CmdResult<()> {
+    state.post(&format!("/ai/approvals/{id}"), &ApprovalAnswer { approve }).await
+}
+
+#[tauri::command]
 async fn ai_models(state: State<'_, AppState>, provider_id: String) -> CmdResult<Vec<String>> {
     state.get(&format!("/ai/providers/{provider_id}/models")).await
 }
 
 #[tauri::command]
-async fn list_conversations(state: State<'_, AppState>) -> CmdResult<Vec<ConversationSummary>> {
-    state.get("/ai/conversations").await
+async fn ai_set_agent(state: State<'_, AppState>, agent: AgentProfile) -> CmdResult<AiSettings> {
+    state.send(state.http.put(state.url("/ai/agent")?).json(&agent)).await
 }
 
 #[tauri::command]
-async fn create_conversation(state: State<'_, AppState>, request: NewConversation) -> CmdResult<Conversation> {
-    state.post("/ai/conversations", &request).await
+async fn get_chat(state: State<'_, AppState>) -> CmdResult<Conversation> {
+    state.get("/ai/chat").await
 }
 
 #[tauri::command]
-async fn get_conversation(state: State<'_, AppState>, id: String) -> CmdResult<Conversation> {
-    state.get(&format!("/ai/conversations/{id}")).await
-}
-
-#[tauri::command]
-async fn update_conversation(state: State<'_, AppState>, id: String, update: ConversationUpdate) -> CmdResult<Conversation> {
-    state.send(state.http.patch(state.url(&format!("/ai/conversations/{id}"))?).json(&update)).await
-}
-
-#[tauri::command]
-async fn delete_conversation(state: State<'_, AppState>, id: String) -> CmdResult<()> {
-    state.send(state.http.delete(state.url(&format!("/ai/conversations/{id}"))?)).await
+async fn clear_chat(state: State<'_, AppState>) -> CmdResult<()> {
+    state.send(state.http.delete(state.url("/ai/chat")?)).await
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ChatStreamPayload {
     request_id: String,
-    conversation_id: String,
     event: ChatStreamEvent,
 }
 
@@ -253,10 +262,9 @@ async fn chat_send(
     app: AppHandle,
     state: State<'_, AppState>,
     request_id: String,
-    conversation_id: String,
     message: SendMessage,
 ) -> CmdResult<()> {
-    let url = state.url(&format!("/ai/conversations/{conversation_id}/messages"))?;
+    let url = state.url("/ai/chat/messages")?;
     let res = state.stream_http.post(url).json(&message).send().await.map_err(|e| e.to_string())?;
     if !res.status().is_success() {
         let status = res.status();
@@ -268,10 +276,7 @@ async fn chat_send(
     let app2 = app.clone();
     let handle = tauri::async_runtime::spawn(async move {
         let emit = |event: ChatStreamEvent| {
-            let _ = app2.emit(
-                "chat-stream",
-                ChatStreamPayload { request_id: rid.clone(), conversation_id: conversation_id.clone(), event },
-            );
+            let _ = app2.emit("chat-stream", ChatStreamPayload { request_id: rid.clone(), event });
         };
         let mut stream = res.bytes_stream();
         let mut buf = String::new();
@@ -419,13 +424,15 @@ pub fn run() {
             ai_delete_provider,
             ai_set_defaults,
             ai_models,
-            list_conversations,
-            create_conversation,
-            get_conversation,
-            update_conversation,
-            delete_conversation,
+            ai_set_agent,
+            get_chat,
+            clear_chat,
             chat_send,
             chat_cancel,
+            ai_set_tools,
+            ai_decision_models,
+            ai_evaluate_command,
+            ai_answer_approval,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la aplicación");

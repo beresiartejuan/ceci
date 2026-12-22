@@ -260,14 +260,192 @@ pub struct AiProviderInput {
 pub struct AiSettings {
     pub providers: Vec<AiProviderInfo>,
     pub default_provider: Option<String>,
-    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub agent: AgentProfile,
+    #[serde(default)]
+    pub tools: ToolSettings,
+}
+
+pub const DEFAULT_AGENT_NAME: &str = "Ceci";
+pub const DEFAULT_HISTORY_LIMIT: usize = 40;
+
+/// Identidad del agente principal: el único chat de Ceci.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProfile {
+    #[serde(default = "default_agent_name")]
+    pub name: String,
+    /// Personalidad, rol e instrucciones: va en el mensaje de sistema.
+    #[serde(default)]
+    pub profile: String,
+    /// Cuántos mensajes recientes del historial recibe el modelo.
+    #[serde(default = "default_history_limit")]
+    pub history_limit: usize,
+}
+
+fn default_agent_name() -> String {
+    DEFAULT_AGENT_NAME.into()
+}
+
+fn default_history_limit() -> usize {
+    DEFAULT_HISTORY_LIMIT
+}
+
+impl Default for AgentProfile {
+    fn default() -> Self {
+        Self { name: default_agent_name(), profile: String::new(), history_limit: DEFAULT_HISTORY_LIMIT }
+    }
+}
+
+/// Niveles de confianza: cuanto más alto, más comandos se aprueban solos.
+pub const TRUST_LEVELS: u8 = 5;
+
+/// Herramientas de la IA (por ahora: ejecutar comandos en el worker).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolSettings {
+    /// La IA puede pedir ejecutar comandos.
+    #[serde(default)]
+    pub enabled: bool,
+    /// 0 = preguntar siempre … 4 = aprobar todo salvo reglas fijas.
+    #[serde(default = "default_trust")]
+    pub trust_level: u8,
+    /// Modelo de decisión que evalúa el riesgo de cada comando (por ejemplo
+    /// `liquid/d1.3` en OpenRouter, vía su Decisions API).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_model: Option<String>,
+    /// Carpeta de trabajo por defecto (si falta, el HOME del worker).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_cwd: Option<String>,
+    #[serde(default = "default_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_trust() -> u8 {
+    1
+}
+fn default_timeout() -> u64 {
+    60
+}
+
+impl Default for ToolSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            trust_level: default_trust(),
+            decision_provider_id: None,
+            decision_model: None,
+            default_cwd: None,
+            timeout_secs: default_timeout(),
+        }
+    }
+}
+
+/// Evaluación de riesgo de un comando hecha por el modelo de decisión.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RiskAssessment {
+    /// Riesgo esperado, continuo entre 0 (solo lectura) y 3 (peligroso).
+    pub score: f32,
+    /// Nivel más probable (0-3).
+    pub level: u8,
+    /// Probabilidad de cada nivel 0-3.
+    pub probabilities: Vec<f32>,
+    /// Probabilidad de que el comando tenga sentido para el pedido.
+    pub on_task: Option<f32>,
+    pub model: String,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DecisionBy {
+    /// Esperando la respuesta del usuario.
+    Pending,
+    /// Aprobado solo, según el nivel de confianza.
+    Auto,
+    /// Lo decidió el usuario.
+    User,
+    /// Nadie respondió a tiempo.
+    Timeout,
+    /// Se canceló la respuesta.
+    Cancelled,
+    /// La llamada era inválida (herramienta desconocida, sin comando...).
+    Invalid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolDecision {
+    pub approved: bool,
+    pub by: DecisionBy,
+    pub reason: String,
+    /// Regla fija que obligó a preguntar, si hubo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<RiskAssessment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandResult {
+    pub exit_code: Option<i32>,
+    /// stdout y stderr mezclados, recortados si son muy largos.
+    pub output: String,
+    pub truncated: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub duration_ms: u64,
+}
+
+/// Pedido de herramienta hecho por el modelo, con su decisión y resultado.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallRecord {
+    pub id: String,
+    pub name: String,
+    /// Argumentos tal como los mandó el modelo (JSON).
+    pub arguments: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<ToolDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<CommandResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalAnswer {
+    pub approve: bool,
+}
+
+/// Prueba del juez de comandos (Ajustes → "Probar").
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvaluateCommand {
+    pub command: String,
+    pub request: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandEvaluation {
+    pub auto_approve: bool,
+    pub reason: String,
+    pub rule: Option<String>,
+    pub risk: Option<RiskAssessment>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiDefaults {
     pub default_provider: Option<String>,
-    pub system_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,46 +474,24 @@ pub struct ChatMessage {
     pub incomplete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Herramientas que pidió el modelo en este paso (con decisión y resultado).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallRecord>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// El chat principal (hay uno solo, guardado en el worker).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Conversation {
-    pub id: String,
-    pub title: String,
-    pub created_at: u64,
+    #[serde(default)]
     pub updated_at: u64,
+    /// Último proveedor y modelo usados.
+    #[serde(default)]
     pub provider_id: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
-    /// Si falta se usa el `system_prompt` global.
-    pub system_prompt: Option<String>,
+    #[serde(default)]
     pub messages: Vec<ChatMessage>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConversationSummary {
-    pub id: String,
-    pub title: String,
-    pub updated_at: u64,
-    pub message_count: usize,
-    pub model: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NewConversation {
-    pub provider_id: Option<String>,
-    pub model: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConversationUpdate {
-    pub title: Option<String>,
-    pub provider_id: Option<String>,
-    pub model: Option<String>,
-    pub system_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -345,14 +501,23 @@ pub struct SendMessage {
     pub provider_id: String,
     pub model: String,
     pub temperature: Option<f32>,
+    /// Permitir que la IA ejecute comandos en esta respuesta.
+    #[serde(default)]
+    pub allow_tools: bool,
 }
 
 /// Eventos del stream de una respuesta (SSE desde el worker).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ChatStreamEvent {
     Delta { content: String },
     Reasoning { content: String },
+    /// La IA pidió (o se actualizó) una herramienta: decisión, resultado…
+    ToolCall { call: ToolCallRecord },
+    /// Hace falta que el usuario apruebe o rechace el comando.
+    ApprovalRequired { approval_id: String, call: ToolCallRecord },
+    /// Terminó un paso intermedio (texto + herramientas); sigue otro.
+    StepDone { message: ChatMessage },
     Done { message: ChatMessage },
     Error { error: String },
 }

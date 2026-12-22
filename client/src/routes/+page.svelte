@@ -8,18 +8,24 @@
   import FileSearch from "$lib/FileSearch.svelte";
   import Chat from "$lib/Chat.svelte";
   import JobsPanel from "$lib/JobsPanel.svelte";
+  import { chat } from "$lib/chat.svelte";
 
   onMount(() => {
     app.init();
   });
 
-  const nav: { id: View; label: string; icon: string }[] = [
+  // Ajustes de IA apenas hay conexión: el menú muestra el nombre del agente.
+  $effect(() => {
+    if (app.connected) chat.init();
+  });
+
+  let nav: { id: View; label: string; icon: string }[] = $derived([
     { id: "local", label: "Repos locales", icon: "folder" },
     { id: "github", label: "GitHub", icon: "github" },
     { id: "files", label: "Archivos", icon: "search" },
-    { id: "chat", label: "Chat IA", icon: "sparkles" },
+    { id: "chat", label: chat.agentName, icon: "sparkles" },
     { id: "settings", label: "Ajustes", icon: "settings" },
-  ];
+  ]);
 
   let host = $derived(app.settings?.workerUrl?.replace(/^https?:\/\//, "") ?? "sin configurar");
 </script>

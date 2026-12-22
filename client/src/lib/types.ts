@@ -147,7 +147,73 @@ export interface AiProviderInput {
 export interface AiSettings {
   providers: AiProviderInfo[];
   defaultProvider: string | null;
-  systemPrompt: string | null;
+  agent: AgentProfile;
+  tools: ToolSettings;
+}
+
+/** Identidad del agente principal (el único chat). */
+export interface AgentProfile {
+  name: string;
+  /** Personalidad, rol e instrucciones. */
+  profile: string;
+  /** Cuántos mensajes recientes recibe el modelo. */
+  historyLimit: number;
+}
+
+export interface ToolSettings {
+  enabled: boolean;
+  /** 0 = preguntar siempre … 4 = aprobar todo salvo reglas fijas */
+  trustLevel: number;
+  decisionProviderId: string | null;
+  decisionModel: string | null;
+  defaultCwd: string | null;
+  timeoutSecs: number;
+}
+
+export interface RiskAssessment {
+  score: number;
+  level: number;
+  probabilities: number[];
+  onTask: number | null;
+  model: string;
+  latencyMs: number;
+}
+
+export type DecisionBy = "pending" | "auto" | "user" | "timeout" | "cancelled" | "invalid";
+
+export interface ToolDecision {
+  approved: boolean;
+  by: DecisionBy;
+  reason: string;
+  rule?: string | null;
+  risk?: RiskAssessment | null;
+}
+
+export interface CommandResult {
+  exitCode: number | null;
+  output: string;
+  truncated: boolean;
+  timedOut: boolean;
+  cancelled: boolean;
+  durationMs: number;
+}
+
+export interface ToolCallRecord {
+  id: string;
+  name: string;
+  arguments: string;
+  command?: string | null;
+  cwd?: string | null;
+  decision?: ToolDecision | null;
+  result?: CommandResult | null;
+}
+
+export interface CommandEvaluation {
+  autoApprove: boolean;
+  reason: string;
+  rule: string | null;
+  risk: RiskAssessment | null;
+  error: string | null;
 }
 
 export type ChatRole = "system" | "user" | "assistant";
@@ -161,42 +227,27 @@ export interface ChatMessage {
   model?: string | null;
   incomplete: boolean;
   error?: string | null;
+  toolCalls?: ToolCallRecord[];
 }
 
+/** El chat principal (hay uno solo, guardado en el worker). */
 export interface Conversation {
-  id: string;
-  title: string;
-  createdAt: number;
   updatedAt: number;
   providerId: string | null;
   model: string | null;
-  systemPrompt: string | null;
   messages: ChatMessage[];
-}
-
-export interface ConversationSummary {
-  id: string;
-  title: string;
-  updatedAt: number;
-  messageCount: number;
-  model: string | null;
-}
-
-export interface ConversationUpdate {
-  title?: string | null;
-  providerId?: string | null;
-  model?: string | null;
-  systemPrompt?: string | null;
 }
 
 export type ChatStreamEvent =
   | { type: "delta"; content: string }
   | { type: "reasoning"; content: string }
+  | { type: "toolCall"; call: ToolCallRecord }
+  | { type: "approvalRequired"; approvalId: string; call: ToolCallRecord }
+  | { type: "stepDone"; message: ChatMessage }
   | { type: "done"; message: ChatMessage }
   | { type: "error"; error: string };
 
 export interface ChatStreamPayload {
   requestId: string;
-  conversationId: string;
   event: ChatStreamEvent;
 }

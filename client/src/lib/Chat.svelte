@@ -2,24 +2,16 @@
   import { tick } from "svelte";
   import { app } from "./store.svelte";
   import { chat, splitThink } from "./chat.svelte";
-  import { timeAgo } from "./format";
   import Icon from "./Icon.svelte";
   import Markdown from "./Markdown.svelte";
+  import ToolCallCard from "./ToolCallCard.svelte";
   import type { ChatMessage } from "./types";
 
   let draft = $state("");
   let scroller = $state<HTMLDivElement | null>(null);
   let input = $state<HTMLTextAreaElement | null>(null);
   let stick = true; // seguir el final mientras llega la respuesta
-  let showPrompt = $state(false);
-  let promptDraft = $state("");
-  let editingTitle = $state(false);
-  let titleDraft = $state("");
-  let confirmDelete = $state<string | null>(null);
-
-  $effect(() => {
-    if (app.connected) chat.init();
-  });
+  let confirmClear = $state(false);
 
   $effect(() => {
     if (chat.providerId) chat.loadModels(chat.providerId);
@@ -63,24 +55,9 @@
     });
   }
 
-  function openPrompt() {
-    promptDraft = chat.current?.systemPrompt ?? "";
-    showPrompt = !showPrompt;
-  }
-
-  async function savePrompt() {
-    await app.run(() => chat.setSystemPrompt(promptDraft), "Instrucciones guardadas");
-    showPrompt = false;
-  }
-
-  async function saveTitle() {
-    editingTitle = false;
-    if (titleDraft.trim() && titleDraft !== chat.current?.title) await app.run(() => chat.rename(titleDraft));
-  }
-
-  async function doDelete(id: string) {
-    confirmDelete = null;
-    await app.run(() => chat.remove(id), "Conversación borrada");
+  async function clearHistory() {
+    confirmClear = false;
+    await app.run(() => chat.clear(), "Historial borrado");
   }
 
   function copy(text: string) {
@@ -95,65 +72,22 @@
   let models = $derived(chat.models[chat.providerId] ?? []);
   let noProviders = $derived(chat.settings !== null && chat.settings.providers.length === 0);
   let canSend = $derived(!!draft.trim() && !chat.streaming && !!chat.providerId && !!chat.model.trim());
-  let live = $derived(chat.streaming && chat.streaming.conversationId === chat.current?.id ? chat.streaming : null);
+  let live = $derived(chat.streaming);
+  let initial = $derived(chat.agentName.trim().charAt(0).toUpperCase() || "C");
+  let tagline = $derived(chat.settings?.agent.profile.split("\n").map((l) => l.trim()).find(Boolean) ?? "");
   let liveParts = $derived(live ? splitThink(live.content) : null);
 </script>
 
 <div class="chat">
-  <!-- ------------------------------------------------ historial -->
-  <aside class="history">
-    <button class="btn primary new" onclick={() => chat.newChat()} disabled={!!chat.streaming || noProviders}>
-      <Icon name="plus" size={15} /> Nueva conversación
-    </button>
-    <div class="convs">
-      {#each chat.conversations as c (c.id)}
-        <div class={["conv", { active: chat.current?.id === c.id }]}>
-          <button class="conv-main" onclick={() => chat.open(c.id)} disabled={!!chat.streaming}>
-            <span class="conv-title">{c.title}</span>
-            <span class="faint conv-meta">{timeAgo(new Date(c.updatedAt * 1000).toISOString())}</span>
-          </button>
-          {#if confirmDelete === c.id}
-            <button class="btn sm icon solid-danger" title="Confirmar" onclick={() => doDelete(c.id)}>
-              <Icon name="check" size={13} />
-            </button>
-            <button class="btn sm icon" title="Cancelar" onclick={() => (confirmDelete = null)}>
-              <Icon name="x" size={13} />
-            </button>
-          {:else}
-            <button class="btn ghost sm icon del" title="Borrar" onclick={() => (confirmDelete = c.id)}>
-              <Icon name="trash" size={13} />
-            </button>
-          {/if}
-        </div>
-      {:else}
-        <p class="faint small pad">Todavía no hay conversaciones.</p>
-      {/each}
-    </div>
-  </aside>
-
-  <!-- ------------------------------------------------ conversación -->
   <section class="main">
     <header class="bar">
-      {#if chat.current && editingTitle}
-        <input
-          class="input title-input"
-          bind:value={titleDraft}
-          onblur={saveTitle}
-          onkeydown={(e) => e.key === "Enter" && saveTitle()}
-        />
-      {:else}
-        <button
-          class="title"
-          title={chat.current ? "Renombrar" : ""}
-          onclick={() => {
-            if (!chat.current) return;
-            titleDraft = chat.current.title;
-            editingTitle = true;
-          }}
-        >
-          {chat.current?.title ?? "Nueva conversación"}
-        </button>
-      {/if}
+      <div class="who">
+        <div class="avatar">{initial}</div>
+        <div class="who-text">
+          <strong>{chat.agentName}</strong>
+          <span class="faint tagline" title={tagline}>{tagline || "Agente principal"}</span>
+        </div>
+      </div>
       <div class="pickers">
         <select
           class="input"
@@ -182,28 +116,37 @@
           <Icon name={chat.modelsError ? "alert" : "refresh"} size={14} class={chat.modelsLoading ? "spin" : ""} />
         </button>
         <button
-          class={["btn icon", { on: !!chat.current?.systemPrompt }]}
-          title="Instrucciones de esta conversación"
-          onclick={openPrompt}
-          disabled={!chat.current}
+          class={["btn icon", { on: chat.toolsEnabled && chat.allowTools }]}
+          title={!chat.toolsEnabled
+            ? "Activá los comandos en Ajustes → IA"
+            : chat.allowTools
+              ? "Puede ejecutar comandos en el worker (clic para desactivar)"
+              : "Comandos desactivados (clic para activar)"}
+          onclick={() => (chat.allowTools = !chat.allowTools)}
+          disabled={!chat.toolsEnabled || !!chat.streaming}
         >
+          <Icon name="terminal" size={14} />
+        </button>
+        <button class="btn icon" title="Nombre y perfil del agente" onclick={() => (app.view = "settings")}>
           <Icon name="sliders" size={14} />
         </button>
+        {#if confirmClear}
+          <button class="btn sm solid-danger" onclick={clearHistory}><Icon name="check" size={13} /> Borrar</button>
+          <button class="btn sm icon" title="Cancelar" onclick={() => (confirmClear = false)}>
+            <Icon name="x" size={13} />
+          </button>
+        {:else}
+          <button
+            class="btn icon"
+            title="Borrar el historial"
+            onclick={() => (confirmClear = true)}
+            disabled={!!chat.streaming || !chat.current?.messages.length}
+          >
+            <Icon name="trash" size={14} />
+          </button>
+        {/if}
       </div>
     </header>
-
-    {#if showPrompt && chat.current}
-      <div class="prompt card">
-        <label class="small dim" for="sys-prompt">
-          Instrucciones de sistema para esta conversación (si está vacío se usan las globales de Ajustes)
-        </label>
-        <textarea id="sys-prompt" class="input area" rows="3" bind:value={promptDraft}></textarea>
-        <div class="row-end">
-          <button class="btn sm" onclick={() => (showPrompt = false)}>Cancelar</button>
-          <button class="btn sm primary" onclick={savePrompt}>Guardar</button>
-        </div>
-      </div>
-    {/if}
 
     <div class="messages" bind:this={scroller} onscroll={onScroll}>
       {#if noProviders}
@@ -219,8 +162,10 @@
       {:else if !chat.current?.messages.length && !live}
         <div class="empty">
           <Icon name="sparkles" size={36} />
-          <h3>¿En qué te ayudo?</h3>
-          <p>Las conversaciones se guardan en el worker y las podés retomar desde cualquier cliente.</p>
+          <h3>Hola, soy {chat.agentName}</h3>
+          <p>
+            Este chat se guarda en el worker y sigue donde lo dejaste. Mi nombre y mi perfil se cambian en Ajustes → IA.
+          </p>
         </div>
       {:else}
         {#each chat.current?.messages ?? [] as m, i (i)}
@@ -237,6 +182,9 @@
                 </details>
               {/if}
               {#if parts.answer}<Markdown source={parts.answer} />{/if}
+              {#each m.toolCalls ?? [] as call (call.id)}
+                <ToolCallCard {call} />
+              {/each}
               {#if m.error}
                 <p class="msg-error"><Icon name="alert" size={14} /> {m.error}</p>
               {/if}
@@ -266,9 +214,16 @@
             {/if}
             {#if liveParts?.answer}
               <Markdown source={liveParts.answer} />
-            {:else if !think}
+            {:else if !think && !live.calls.length}
               <div class="typing"><span></span><span></span><span></span></div>
             {/if}
+            {#each live.calls as call (call.id)}
+              <ToolCallCard
+                {call}
+                awaiting={!!live.approvals[call.id]}
+                onanswer={(approve) => chat.answerApproval(call.id, approve)}
+              />
+            {/each}
           </div>
         {/if}
       {/if}
@@ -307,72 +262,12 @@
 
 <style>
   .chat {
-    display: grid;
-    grid-template-columns: 250px 1fr;
-    gap: 18px;
+    display: flex;
     flex: 1;
     min-height: 0;
-  }
-  .history {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    min-height: 0;
-  }
-  .new {
-    justify-content: center;
-  }
-  .convs {
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .conv {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    border-radius: var(--radius-sm);
-    padding-right: 4px;
-  }
-  .conv:hover,
-  .conv.active {
-    background: var(--bg-hover);
-  }
-  .conv.active {
-    box-shadow: inset 2px 0 0 var(--accent);
-  }
-  .conv-main {
-    all: unset;
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    padding: 8px 10px;
-    cursor: pointer;
-  }
-  .conv-title {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: 13.5px;
-  }
-  .conv-meta {
-    font-size: 11.5px;
-  }
-  .conv .del {
-    opacity: 0;
-  }
-  .conv:hover .del {
-    opacity: 1;
-  }
-  .small {
-    font-size: 12.5px;
-  }
-  .pad {
-    padding: 4px 10px;
   }
   .main {
+    flex: 1;
     display: flex;
     flex-direction: column;
     min-height: 0;
@@ -385,19 +280,38 @@
     padding-bottom: 12px;
     border-bottom: 1px solid var(--border);
   }
-  .title {
-    all: unset;
+  .who {
     flex: 1;
     min-width: 0;
-    font-size: 17px;
-    font-weight: 650;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .avatar {
+    width: 34px;
+    height: 34px;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+    font-weight: 700;
+  }
+  .who-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .who-text strong {
+    font-size: 16px;
+  }
+  .tagline {
+    font-size: 12px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    cursor: text;
-  }
-  .title-input {
-    flex: 1;
   }
   .pickers {
     display: flex;
@@ -416,24 +330,6 @@
   .btn.on {
     color: var(--accent);
     border-color: var(--accent);
-  }
-  .prompt {
-    margin-top: 10px;
-    padding: 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .area {
-    height: auto;
-    padding: 8px 10px;
-    resize: vertical;
-    font-family: inherit;
-  }
-  .row-end {
-    display: flex;
-    justify-content: flex-end;
-    gap: 6px;
   }
   .messages {
     flex: 1;
@@ -573,13 +469,5 @@
   }
   .stop {
     color: var(--danger);
-  }
-  @media (max-width: 1000px) {
-    .chat {
-      grid-template-columns: 1fr;
-    }
-    .history {
-      display: none;
-    }
   }
 </style>

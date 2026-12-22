@@ -27,7 +27,6 @@
   let testing = $state(false);
   let saving = $state(false);
   let confirmDelete = $state<string | null>(null);
-  let systemPrompt = $state("");
 
   $effect(() => {
     if (app.connected && !settings) load();
@@ -44,9 +43,7 @@
 
   function apply(s: AiSettings) {
     settings = s;
-    systemPrompt = s.systemPrompt ?? "";
     chat.settings = s; // el chat usa la misma info
-    if (!chat.current) chat.useDefaults();
   }
 
   function startNew(preset?: (typeof PRESETS)[number]) {
@@ -113,17 +110,10 @@
   }
 
   async function setDefault(id: string) {
-    const s = await app.run(() => api.aiSetDefaults(id, settings?.systemPrompt ?? null));
+    const s = await app.run(() => api.aiSetDefaults(id));
     if (s) apply(s);
   }
 
-  async function savePrompt() {
-    const s = await app.run(
-      () => api.aiSetDefaults(settings?.defaultProvider ?? null, systemPrompt.trim() || null),
-      "Instrucciones guardadas",
-    );
-    if (s) apply(s);
-  }
 </script>
 
 <section class="card section">
@@ -236,14 +226,6 @@
       </div>
     {/if}
 
-    <div class="prompt">
-      <label for="global-prompt"><span>Instrucciones de sistema globales</span>
-        <span class="faint">(cada conversación las puede reemplazar)</span></label>
-      <textarea id="global-prompt" class="input area" rows="3" bind:value={systemPrompt} placeholder="Respondé en español, de forma concisa."></textarea>
-      <div class="actions">
-        <button class="btn sm primary" onclick={savePrompt} disabled={systemPrompt === (settings.systemPrompt ?? "")}>Guardar instrucciones</button>
-      </div>
-    </div>
   {/if}
 </section>
 
@@ -367,20 +349,5 @@
     justify-content: flex-end;
     gap: 8px;
     margin-top: 14px;
-  }
-  .prompt {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    font-size: 13px;
-  }
-  .prompt .actions {
-    margin-top: 4px;
-  }
-  .area {
-    height: auto;
-    padding: 8px 10px;
-    resize: vertical;
-    font-family: inherit;
   }
 </style>

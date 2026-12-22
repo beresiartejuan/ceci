@@ -1,21 +1,23 @@
-// Estado del chat con IA. Las conversaciones viven en el worker; acá sólo
-// se guarda la que está abierta y la respuesta que se está recibiendo.
+// Estado del chat con el agente principal. Hay un solo chat y vive en el
+// worker; acá se guarda una copia y la respuesta que se está recibiendo.
 
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { errorMessage } from "./format";
-import type { AiSettings, ChatMessage, ChatStreamPayload, Conversation, ConversationSummary } from "./types";
+import type { AiSettings, ChatMessage, ChatStreamPayload, Conversation, ToolCallRecord } from "./types";
 
 interface Streaming {
   requestId: string;
-  conversationId: string;
   content: string;
   reasoning: string;
+  /** Comandos del paso actual (con decisión y resultado a medida que llegan). */
+  calls: ToolCallRecord[];
+  /** callId → approvalId de los comandos esperando tu respuesta. */
+  approvals: Record<string, string>;
 }
 
 class ChatStore {
   settings = $state<AiSettings | null>(null);
-  conversations = $state<ConversationSummary[]>([]);
   current = $state<Conversation | null>(null);
   providerId = $state("");
   model = $state("");
@@ -24,7 +26,12 @@ class ChatStore {
   modelsError = $state<string | null>(null);
   streaming = $state<Streaming | null>(null);
   error = $state<string | null>(null);
+  /** Permitir comandos en los mensajes que se envíen (si están habilitados). */
+  allowTools = $state(true);
   private listening = false;
+
+  toolsEnabled = $derived(!!this.settings?.tools.enabled);
+  agentName = $derived(this.settings?.agent.name || "Ceci");
 
   provider = $derived(this.settings?.providers.find((p) => p.id === this.providerId) ?? null);
 
@@ -33,24 +40,38 @@ class ChatStore {
       this.listening = true;
       await listen<ChatStreamPayload>("chat-stream", (e) => this.onStream(e.payload));
     }
-    await Promise.all([this.loadSettings(), this.loadConversations()]);
+    await Promise.all([this.loadSettings(), this.loadChat()]);
   }
 
   async loadSettings() {
     try {
       this.settings = await api.aiSettings();
       this.error = null;
-      if (!this.current) this.useDefaults();
+      this.pickModel();
     } catch (e) {
       this.error = errorMessage(e);
     }
   }
 
-  async loadConversations() {
+  async loadChat() {
+    if (this.streaming) return;
     try {
-      this.conversations = await api.listConversations();
-    } catch {
-      /* el error se ve en loadSettings */
+      this.current = await api.getChat();
+      this.pickModel();
+    } catch (e) {
+      this.error = errorMessage(e);
+    }
+  }
+
+  /** Arranca con el último proveedor/modelo usado si sigue existiendo. */
+  private pickModel() {
+    if (this.providerId && this.settings?.providers.some((p) => p.id === this.providerId)) return;
+    const last = this.current?.providerId;
+    if (last && this.settings?.providers.some((p) => p.id === last)) {
+      this.providerId = last;
+      this.model = this.current?.model ?? "";
+    } else {
+      this.useDefaults();
     }
   }
 
@@ -86,43 +107,11 @@ class ChatStore {
     }
   }
 
-  newChat() {
+  /** Borra el historial (en el worker). */
+  async clear() {
     if (this.streaming) return;
-    this.current = null;
-    this.useDefaults();
-  }
-
-  async open(id: string) {
-    if (this.streaming) return;
-    try {
-      this.current = await api.getConversation(id);
-      const providers = this.settings?.providers ?? [];
-      if (this.current.providerId && providers.some((p) => p.id === this.current!.providerId)) {
-        this.providerId = this.current.providerId;
-        this.model = this.current.model ?? "";
-      } else {
-        this.useDefaults();
-      }
-    } catch (e) {
-      this.error = errorMessage(e);
-    }
-  }
-
-  async remove(id: string) {
-    await api.deleteConversation(id);
-    if (this.current?.id === id) this.newChat();
-    await this.loadConversations();
-  }
-
-  async rename(title: string) {
-    if (!this.current || !title.trim()) return;
-    this.current = await api.updateConversation(this.current.id, { title });
-    await this.loadConversations();
-  }
-
-  async setSystemPrompt(prompt: string) {
-    if (!this.current) return;
-    this.current = await api.updateConversation(this.current.id, { systemPrompt: prompt });
+    await api.clearChat();
+    if (this.current) this.current.messages = [];
   }
 
   /** Devuelve false si no se pudo enviar (para no perder el texto). */
@@ -131,21 +120,20 @@ class ChatStore {
     if (!content || this.streaming || !this.providerId || !this.model.trim()) return false;
     this.error = null;
     try {
-      if (!this.current) {
-        this.current = await api.createConversation(this.providerId, this.model);
-      }
+      if (!this.current) this.current = { updatedAt: 0, providerId: null, model: null, messages: [] };
       const conv = this.current;
       const userMsg: ChatMessage = { role: "user", content, createdAt: Date.now() / 1000, incomplete: false };
       conv.messages.push(userMsg);
 
       const requestId = crypto.randomUUID();
-      this.streaming = { requestId, conversationId: conv.id, content: "", reasoning: "" };
+      this.streaming = { requestId, content: "", reasoning: "", calls: [], approvals: {} };
       try {
-        await api.chatSend(requestId, conv.id, {
+        await api.chatSend(requestId, {
           content,
           providerId: this.providerId,
           model: this.model.trim(),
           temperature: null,
+          allowTools: this.toolsEnabled && this.allowTools,
         });
       } catch (e) {
         // El worker no aceptó el pedido: el mensaje no quedó guardado.
@@ -153,7 +141,6 @@ class ChatStore {
         conv.messages.pop();
         throw e;
       }
-      this.loadConversations();
       return true;
     } catch (e) {
       this.error = errorMessage(e);
@@ -167,17 +154,25 @@ class ChatStore {
     await api.chatCancel(s.requestId);
     this.streaming = null;
     // El worker guarda lo que llegó hasta el corte: recargamos para verlo.
-    setTimeout(() => this.reload(s.conversationId), 600);
+    setTimeout(() => this.loadChat(), 600);
   }
 
-  private async reload(id: string) {
-    if (this.current?.id !== id) return;
+  async answerApproval(callId: string, approve: boolean) {
+    const s = this.streaming;
+    const approvalId = s?.approvals[callId];
+    if (!s || !approvalId) return;
+    delete s.approvals[callId];
     try {
-      this.current = await api.getConversation(id);
-    } catch {
-      /* ignorar */
+      await api.aiAnswerApproval(approvalId, approve);
+    } catch (e) {
+      this.error = errorMessage(e);
     }
-    this.loadConversations();
+  }
+
+  private upsertCall(s: Streaming, call: ToolCallRecord) {
+    const i = s.calls.findIndex((c) => c.id === call.id);
+    if (i >= 0) s.calls[i] = call;
+    else s.calls.push(call);
   }
 
   private onStream(p: ChatStreamPayload) {
@@ -191,15 +186,30 @@ class ChatStore {
       case "reasoning":
         s.reasoning += ev.content;
         break;
+      case "toolCall":
+        this.upsertCall(s, ev.call);
+        if (ev.call.decision?.by !== "pending") delete s.approvals[ev.call.id];
+        break;
+      case "approvalRequired":
+        this.upsertCall(s, ev.call);
+        s.approvals[ev.call.id] = ev.approvalId;
+        break;
+      case "stepDone":
+        // Paso intermedio guardado: pasa al historial y arranca el siguiente.
+        this.current?.messages.push(ev.message);
+        s.content = "";
+        s.reasoning = "";
+        s.calls = [];
+        s.approvals = {};
+        break;
       case "done":
-        if (this.current?.id === p.conversationId) this.current.messages.push(ev.message);
+        this.current?.messages.push(ev.message);
         this.streaming = null;
-        this.loadConversations();
         break;
       case "error":
         this.error = ev.error;
         this.streaming = null;
-        this.reload(p.conversationId);
+        this.loadChat();
         break;
     }
   }

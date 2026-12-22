@@ -12,7 +12,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use ceci_protocol::{AiProviderInfo, DEFAULT_PORT, WorkerConfig};
+use ceci_protocol::{AgentProfile, AiProviderInfo, DEFAULT_PORT, ToolSettings, WorkerConfig};
 use serde::{Deserialize, Serialize};
 
 /// Archivo completo del worker. `WorkerConfig` (lo que el cliente puede
@@ -40,13 +40,24 @@ pub struct AiConfig {
     pub providers: Vec<ProviderConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system_prompt: Option<String>,
+    /// Nombre y perfil del agente principal.
+    #[serde(default)]
+    pub agent: AgentProfile,
+    /// Versiones viejas guardaban acá las instrucciones globales: al cargar
+    /// pasan al perfil del agente.
+    #[serde(default, skip_serializing)]
+    system_prompt: Option<String>,
+    /// Herramientas (comandos) y auto-aprobación.
+    #[serde(default)]
+    pub tools: ToolSettings,
 }
 
 impl AiConfig {
     fn is_empty(&self) -> bool {
-        self.providers.is_empty() && self.default_provider.is_none() && self.system_prompt.is_none()
+        self.providers.is_empty()
+            && self.default_provider.is_none()
+            && self.agent == AgentProfile::default()
+            && self.tools == ToolSettings::default()
     }
 
     pub fn provider(&self, id: &str) -> Option<&ProviderConfig> {
@@ -118,10 +129,18 @@ pub fn config_path() -> PathBuf {
 pub fn load() -> FileConfig {
     let path = config_path();
     match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-            tracing::warn!("config inválida en {}: {e}; uso valores por defecto", path.display());
-            FileConfig::default()
-        }),
+        Ok(text) => {
+            let mut cfg: FileConfig = serde_json::from_str(&text).unwrap_or_else(|e| {
+                tracing::warn!("config inválida en {}: {e}; uso valores por defecto", path.display());
+                FileConfig::default()
+            });
+            if let Some(old) = cfg.ai.system_prompt.take().filter(|s| !s.trim().is_empty()) {
+                if cfg.ai.agent.profile.trim().is_empty() {
+                    cfg.ai.agent.profile = old;
+                }
+            }
+            cfg
+        }
         Err(_) => {
             tracing::info!("sin config en {}; uso valores por defecto", path.display());
             FileConfig::default()

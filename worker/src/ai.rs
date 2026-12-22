@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use ceci_protocol::{ChatMessage, ChatRole};
+use ceci_protocol::{ChatMessage, ChatRole, DecisionBy, ToolCallRecord};
 use serde_json::{Value, json};
 
 use crate::config::ProviderConfig;
@@ -71,8 +71,11 @@ fn describe(e: reqwest::Error, provider: &ProviderConfig) -> anyhow::Error {
     }
 }
 
-pub async fn list_models(http: &reqwest::Client, provider: &ProviderConfig) -> Result<Vec<String>> {
+/// Modelos del proveedor. `query` filtra (por ejemplo
+/// `output_modalities=decisions` en OpenRouter lista sólo modelos de decisión).
+pub async fn list_models(http: &reqwest::Client, provider: &ProviderConfig, query: &[(&str, &str)]) -> Result<Vec<String>> {
     let res = request(http, reqwest::Method::GET, provider, "models")
+        .query(query)
         .timeout(Duration::from_secs(30))
         .send()
         .await
@@ -90,6 +93,44 @@ pub async fn list_models(http: &reqwest::Client, provider: &ProviderConfig) -> R
     Ok(ids)
 }
 
+/// Definición de la herramienta `run_command` (formato OpenAI).
+pub fn run_command_tool() -> Value {
+    json!([{
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": "Run a shell command with `bash -c` on the worker machine (Debian Linux, regular user, \
+                            no sudo, no interactive input) and get its exit code and combined stdout/stderr \
+                            (truncated to ~16 KB). The user may need to approve it first and can deny it.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "The shell command to run." },
+                    "cwd": { "type": "string", "description": "Working directory: absolute path or starting with ~. Defaults to the user's home." },
+                    "timeout_secs": { "type": "integer", "description": "Maximum seconds to wait (default from settings, max 600)." }
+                },
+                "required": ["command"]
+            }
+        }
+    }])
+}
+
+/// Lo que ve el modelo como resultado de una herramienta.
+pub fn tool_result_text(call: &ToolCallRecord) -> String {
+    if let Some(r) = &call.result {
+        return crate::exec::result_for_model(r);
+    }
+    match &call.decision {
+        Some(d) if !d.approved => match d.by {
+            DecisionBy::User => "The user denied running this command. Do not retry the same command; ask or try another approach.".into(),
+            DecisionBy::Timeout => "Nobody approved the command in time; it was not run.".into(),
+            DecisionBy::Cancelled => "The response was cancelled; the command was not run.".into(),
+            _ => format!("The command was not run: {}", d.reason),
+        },
+        _ => "The command was not run.".into(),
+    }
+}
+
 /// Arma los mensajes para la API: system prompt + historial válido.
 pub fn build_messages(system_prompt: Option<&str>, history: &[ChatMessage]) -> Vec<Value> {
     let mut out = Vec::new();
@@ -97,6 +138,10 @@ pub fn build_messages(system_prompt: Option<&str>, history: &[ChatMessage]) -> V
         out.push(json!({ "role": "system", "content": sp }));
     }
     for m in history {
+        if m.role == ChatRole::Assistant && !m.tool_calls.is_empty() {
+            out.extend(assistant_with_tools(m));
+            continue;
+        }
         // Respuestas fallidas sin contenido no aportan y algunos proveedores
         // rechazan mensajes vacíos.
         if m.content.trim().is_empty() {
@@ -112,17 +157,36 @@ pub fn build_messages(system_prompt: Option<&str>, history: &[ChatMessage]) -> V
     out
 }
 
+/// Mensaje del asistente con sus `tool_calls` + un mensaje `tool` por cada uno.
+pub fn assistant_with_tools(m: &ChatMessage) -> Vec<Value> {
+    let calls: Vec<Value> = m
+        .tool_calls
+        .iter()
+        .map(|c| json!({ "id": c.id, "type": "function", "function": { "name": c.name, "arguments": c.arguments } }))
+        .collect();
+    let content = if m.content.trim().is_empty() { Value::Null } else { json!(m.content) };
+    let mut out = vec![json!({ "role": "assistant", "content": content, "tool_calls": calls })];
+    for c in &m.tool_calls {
+        out.push(json!({ "role": "tool", "tool_call_id": c.id, "content": tool_result_text(c) }));
+    }
+    out
+}
+
 /// Abre el stream de una respuesta. El body es SSE: leerlo con [`SseParser`].
 pub async fn start_chat(
     http: &reqwest::Client,
     provider: &ProviderConfig,
     model: &str,
-    messages: Vec<Value>,
+    messages: &[Value],
     temperature: Option<f32>,
+    tools: Option<&Value>,
 ) -> Result<reqwest::Response> {
     let mut body = json!({ "model": model, "messages": messages, "stream": true });
     if let Some(t) = temperature {
         body["temperature"] = json!(t);
+    }
+    if let Some(tools) = tools {
+        body["tools"] = tools.clone();
     }
     let res = request(http, reqwest::Method::POST, provider, "chat/completions")
         .json(&body)
@@ -136,7 +200,52 @@ pub async fn start_chat(
 pub enum Piece {
     Content(String),
     Reasoning(String),
+    /// Fragmento de un pedido de herramienta (se acumulan por `index`).
+    ToolCall { index: usize, id: Option<String>, name: Option<String>, arguments: String },
     Done,
+}
+
+/// Acumula los fragmentos de `tool_calls` de un stream.
+#[derive(Default, Debug)]
+pub struct ToolCallAccumulator {
+    calls: Vec<(String, String, String)>, // id, name, arguments
+}
+
+impl ToolCallAccumulator {
+    pub fn push(&mut self, index: usize, id: Option<String>, name: Option<String>, arguments: &str) {
+        while self.calls.len() <= index {
+            self.calls.push(Default::default());
+        }
+        let call = &mut self.calls[index];
+        if let Some(id) = id.filter(|s| !s.is_empty()) {
+            call.0 = id;
+        }
+        if let Some(name) = name.filter(|s| !s.is_empty()) {
+            call.1 = name;
+        }
+        call.2.push_str(arguments);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.calls.iter().all(|c| c.1.is_empty())
+    }
+
+    pub fn finish(self) -> Vec<ToolCallRecord> {
+        self.calls
+            .into_iter()
+            .enumerate()
+            .filter(|(_, c)| !c.1.is_empty())
+            .map(|(i, (id, name, arguments))| ToolCallRecord {
+                id: if id.is_empty() { format!("call_{i}_{}", crate::chats::new_id()) } else { id },
+                name,
+                arguments: if arguments.trim().is_empty() { "{}".into() } else { arguments },
+                command: None,
+                cwd: None,
+                decision: None,
+                result: None,
+            })
+            .collect()
+    }
 }
 
 /// Parser incremental del SSE de `/chat/completions`.
@@ -176,6 +285,21 @@ impl SseParser {
             if let Some(c) = delta.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 out.push(Piece::Content(c.to_string()));
             }
+            for (pos, tc) in delta.get("tool_calls").and_then(Value::as_array).into_iter().flatten().enumerate() {
+                let func = tc.get("function");
+                // Casi todos mandan los argumentos como string; algunos, como objeto.
+                let arguments = match func.and_then(|f| f.get("arguments")) {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Null) | None => String::new(),
+                    Some(other) => other.to_string(),
+                };
+                out.push(Piece::ToolCall {
+                    index: tc.get("index").and_then(Value::as_u64).map_or(pos, |i| i as usize),
+                    id: tc.get("id").and_then(Value::as_str).map(str::to_string),
+                    name: func.and_then(|f| f.get("name")).and_then(Value::as_str).map(str::to_string),
+                    arguments,
+                });
+            }
         }
         Ok(out)
     }
@@ -202,6 +326,29 @@ mod tests {
     }
 
     #[test]
+    fn accumulates_streamed_tool_calls() {
+        let mut p = SseParser::default();
+        let mut acc = ToolCallAccumulator::default();
+        let chunks: &[&[u8]] = &[
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"run_command\",\"arguments\":\"\"}}]}}]}\n",
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n",
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"ls\\\"}\"}}]}}]}\n",
+        ];
+        for c in chunks {
+            for piece in p.push(c).unwrap() {
+                if let Piece::ToolCall { index, id, name, arguments } = piece {
+                    acc.push(index, id, name, &arguments);
+                }
+            }
+        }
+        let calls = acc.finish();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].name, "run_command");
+        assert_eq!(calls[0].arguments, r#"{"command":"ls"}"#);
+    }
+
+    #[test]
     fn readable_error_messages() {
         let s = reqwest::StatusCode::UNAUTHORIZED;
         assert_eq!(error_message(s, r#"{"error":{"message":"bad key"}}"#), "401 Unauthorized: bad key");
@@ -220,6 +367,7 @@ mod tests {
             model: None,
             incomplete: false,
             error: None,
+            tool_calls: vec![],
         };
         let out = build_messages(Some("sé breve"), &[msg(ChatRole::User, "hola"), msg(ChatRole::Assistant, "")]);
         assert_eq!(out.len(), 2);

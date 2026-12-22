@@ -1,0 +1,174 @@
+<script lang="ts">
+  import { app } from "./store.svelte";
+  import { chat } from "./chat.svelte";
+  import { api } from "./api";
+  import Icon from "./Icon.svelte";
+  import type { AgentProfile } from "./types";
+
+  const EXAMPLE =
+    "Sos mi asistente de sistemas. Hablás en español rioplatense, sos directo y conciso.\n" +
+    "Conocés bien Linux, Rust y git. Antes de cambiar algo, explicás qué vas a hacer.";
+
+  let form = $state<AgentProfile | null>(null);
+  let saving = $state(false);
+
+  // Copia editable cuando llegan (o cambian) los ajustes desde el worker.
+  let saved = $derived(chat.settings?.agent ?? null);
+  $effect(() => {
+    if (saved && !form) form = { ...saved };
+  });
+
+  let dirty = $derived(!!form && !!saved && JSON.stringify(form) !== JSON.stringify(saved));
+  let initial = $derived(form?.name.trim().charAt(0).toUpperCase() || "C");
+
+  async function save() {
+    if (!form) return;
+    saving = true;
+    const s = await app.run(
+      () =>
+        api.aiSetAgent({
+          name: form!.name.trim(),
+          profile: form!.profile.trim(),
+          historyLimit: Number(form!.historyLimit),
+        }),
+      "Perfil del agente guardado",
+    );
+    saving = false;
+    if (s) {
+      chat.settings = s;
+      form = { ...s.agent };
+    }
+  }
+</script>
+
+<section class="card section">
+  <div class="sec-head">
+    <Icon name="sparkles" size={18} />
+    <div>
+      <h2>Agente principal</h2>
+      <p class="dim">
+        Ceci tiene un solo chat con un agente. Su nombre y su perfil (personalidad, rol, cómo responder) van en las
+        instrucciones de sistema de cada mensaje.
+      </p>
+    </div>
+  </div>
+
+  {#if !form}
+    <p class="faint">Conectate al worker para configurar el agente.</p>
+  {:else}
+    <div class="grid">
+      <div class="name-row">
+        <div class="avatar">{initial}</div>
+        <label class="grow">
+          <span>Nombre</span>
+          <input class="input" bind:value={form.name} maxlength="40" placeholder="Ceci" />
+        </label>
+        <label class="limit">
+          <span>Historial que recibe</span>
+          <div class="unit">
+            <input class="input mono" type="number" min="2" max="500" bind:value={form.historyLimit} />
+            <span class="faint">mensajes</span>
+          </div>
+        </label>
+      </div>
+      <label>
+        <span>Perfil</span>
+        <textarea class="input area" rows="6" bind:value={form.profile} placeholder={EXAMPLE}></textarea>
+      </label>
+      <p class="faint small">
+        El historial completo queda guardado en el worker; al modelo sólo se le mandan los últimos mensajes para no
+        pasarse de contexto ni de costo. Si la IA puede ejecutar comandos, sus instrucciones se agregan después del perfil.
+      </p>
+    </div>
+
+    <div class="actions">
+      <button class="btn" onclick={() => (form = saved ? { ...saved } : form)} disabled={!dirty || saving}>
+        Descartar
+      </button>
+      <button class="btn primary" onclick={save} disabled={!dirty || saving || !form.name.trim()}>Guardar</button>
+    </div>
+  {/if}
+</section>
+
+<style>
+  .section {
+    padding: 20px;
+  }
+  .sec-head {
+    display: flex;
+    gap: 12px;
+    align-items: flex-start;
+    margin-bottom: 14px;
+  }
+  .sec-head > :global(svg) {
+    margin-top: 3px;
+    color: var(--accent);
+  }
+  h2 {
+    margin: 0;
+    font-size: 15px;
+  }
+  .sec-head p {
+    margin: 2px 0 0;
+    font-size: 13px;
+  }
+  .small {
+    font-size: 12px;
+    margin: 0;
+    line-height: 1.5;
+  }
+  .grid {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  label {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 12.5px;
+    color: var(--text-dim);
+  }
+  .name-row {
+    display: flex;
+    align-items: flex-end;
+    gap: 12px;
+  }
+  .avatar {
+    width: 36px;
+    height: 36px;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+    font-weight: 700;
+  }
+  .grow {
+    flex: 1;
+    min-width: 0;
+  }
+  .unit {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .unit input {
+    width: 80px;
+  }
+  .area {
+    height: auto;
+    padding: 8px 10px;
+    resize: vertical;
+    font-family: inherit;
+    line-height: 1.5;
+  }
+  .actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 14px;
+  }
+</style>

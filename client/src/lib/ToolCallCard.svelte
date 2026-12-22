@@ -1,0 +1,175 @@
+<script lang="ts">
+  import Icon from "./Icon.svelte";
+  import type { ToolCallRecord } from "./types";
+
+  let {
+    call,
+    awaiting = false,
+    onanswer,
+  }: { call: ToolCallRecord; awaiting?: boolean; onanswer?: (approve: boolean) => void } = $props();
+
+  const RISK = ["solo lectura", "cambios menores", "cambios significativos", "peligroso"];
+
+  let d = $derived(call.decision);
+  let r = $derived(call.result);
+  let running = $derived(!!d?.approved && !r);
+  let evaluating = $derived(d?.by === "pending" && !awaiting);
+  let failed = $derived(!!r && (r.exitCode !== 0 || r.timedOut || r.cancelled));
+  let open = $state(false);
+
+  let status = $derived.by((): { text: string; kind: string } => {
+    if (!d) return { text: "pedido", kind: "" };
+    if (evaluating) return { text: "evaluando riesgo…", kind: "" };
+    if (awaiting) return { text: "esperando tu aprobación", kind: "warn" };
+    if (!d.approved) {
+      const why: Record<string, string> = {
+        user: "rechazado",
+        timeout: "sin respuesta",
+        cancelled: "cancelado",
+        invalid: "inválido",
+      };
+      return { text: why[d.by] ?? "no ejecutado", kind: "danger" };
+    }
+    if (running) return { text: "ejecutando…", kind: "info" };
+    if (r?.timedOut) return { text: "se cortó por tiempo", kind: "danger" };
+    if (r?.cancelled) return { text: "cancelado", kind: "danger" };
+    return {
+      text: `exit ${r?.exitCode ?? "?"}`,
+      kind: failed ? "danger" : "accent",
+    };
+  });
+
+  function fmtMs(ms: number) {
+    return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`;
+  }
+</script>
+
+<div class={["tool", { awaiting }]}>
+  <div class="head">
+    <Icon name="terminal" size={14} />
+    <code class="cmd">{call.command ?? call.name}</code>
+    {#if evaluating || running}<Icon name="loader" size={13} class="spin" />{/if}
+    <span class={["badge", status.kind]}>{status.text}</span>
+  </div>
+
+  <div class="meta">
+    {#if call.cwd}<span class="mono faint">{call.cwd}</span>{/if}
+    {#if d && d.by !== "pending" && d.approved}
+      <span class="faint">· {d.by === "auto" ? "aprobado solo" : "aprobado por vos"}</span>
+    {/if}
+    {#if d?.risk}
+      <span class="faint" title={`Probabilidades: ${d.risk.probabilities.map((p, i) => `${RISK[i]} ${(p * 100).toFixed(0)}%`).join(", ")}`}>
+        · riesgo: <strong class={`risk risk-${d.risk.level}`}>{RISK[d.risk.level]}</strong>
+        {#if d.risk.onTask != null}· relevancia {(d.risk.onTask * 100).toFixed(0)}%{/if}
+      </span>
+    {/if}
+    {#if r}<span class="faint">· {fmtMs(r.durationMs)}</span>{/if}
+  </div>
+
+  {#if d && (awaiting || (!d.approved && d.by !== "pending"))}
+    <p class="reason">{d.rule ? `Regla fija: ${d.rule}` : d.reason}</p>
+  {/if}
+
+  {#if awaiting}
+    <div class="ask">
+      <button class="btn sm" onclick={() => onanswer?.(false)}><Icon name="x" size={13} /> Rechazar</button>
+      <button class="btn sm primary" onclick={() => onanswer?.(true)}><Icon name="check" size={13} /> Ejecutar</button>
+    </div>
+  {/if}
+
+  {#if r}
+    <button class="toggle faint" onclick={() => (open = !open)}>
+      <Icon name="chevron" size={12} class={open ? "rot" : ""} />
+      {open ? "Ocultar salida" : "Ver salida"}{r.truncated ? " (recortada)" : ""}
+    </button>
+    {#if open}
+      <pre>{r.output || "(sin salida)"}</pre>
+    {/if}
+  {/if}
+</div>
+
+<style>
+  .tool {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    padding: 8px 12px;
+    margin: 8px 0;
+    font-size: 13px;
+  }
+  .tool.awaiting {
+    border-color: var(--warn);
+    box-shadow: 0 0 0 3px var(--warn-soft);
+  }
+  .head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .head > :global(svg:first-child) {
+    color: var(--text-faint);
+    flex-shrink: 0;
+  }
+  .cmd {
+    flex: 1;
+    min-width: 0;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  .meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 4px;
+    font-size: 11.5px;
+  }
+  .risk-0,
+  .risk-1 {
+    color: var(--accent);
+  }
+  .risk-2 {
+    color: var(--warn);
+  }
+  .risk-3 {
+    color: var(--danger);
+  }
+  .reason {
+    margin: 6px 0 0;
+    font-size: 12.5px;
+    color: var(--text-dim);
+  }
+  .ask {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .toggle {
+    all: unset;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 6px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .toggle :global(.rot) {
+    transform: rotate(90deg);
+  }
+  pre {
+    margin: 6px 0 0;
+    max-height: 300px;
+    overflow: auto;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+</style>

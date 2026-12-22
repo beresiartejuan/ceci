@@ -3,7 +3,11 @@
   "port": 7878,
   "ai": {
     "defaultProvider": "openrouter",
-    "systemPrompt": "Respondé en español, de forma concisa.",
+    "agent": {
+      "name": "Ceci",
+      "profile": "Respondé en español, de forma concisa.",
+      "historyLimit": 40
+    },
     "providers": [
       {
         "id": "openrouter",
@@ -11,7 +15,9 @@
         "baseUrl": "https://openrouter.ai/api/v1",
         "apiKeyEnv": "OPENROUTER_API_KEY",
         "defaultModel": "openai/gpt-4o-mini",
-        "headers": { "X-Title": "ceci" }
+        "headers": {
+          "X-Title": "ceci"
+        }
       },
       {
         "id": "ollama",
@@ -19,6 +25,14 @@
         "baseUrl": "http://localhost:11434/v1",
         "defaultModel": "qwen3:4b"
       }
-    ]
+    ],
+    "tools": {
+      "enabled": true,
+      "trustLevel": 1,
+      "decisionProviderId": "openrouter",
+      "decisionModel": "liquid/d1.3",
+      "defaultCwd": "~",
+      "timeoutSecs": 60
+    }
   }
 }

@@ -6,7 +6,7 @@ App distribuida en dos máquinas Linux conectadas por **Tailscale**:
 - **client** (`client/`): app de escritorio Tauri 2 + SvelteKit (Svelte 5). Habla con el worker por HTTP + SSE.
 - **protocol** (`crates/protocol/`): tipos compartidos (serde) entre ambos.
 
-Funciones actuales: listar repos del worker (tamaño en disco, rama, cambios, commits adelante/atrás, último commit), descargar repos (incluidos privados), actualizarlos (`git pull --ff-only`), borrarlos localmente, configurar la cuenta de `gh` del worker (device flow o token) chatear con IA usando cualquier API compatible con OpenAI (OpenRouter, Groq, Gemini, Ollama, OpenAI, DeepSeek…) y buscar archivos por nombre en `/home`, `/mnt`, `/opt` y `/media` (en paralelo, con el crate `ignore` de ripgrep/fd, omitiendo `node_modules`, `.git`, `target` y similares).
+Funciones actuales: listar repos del worker (tamaño en disco, rama, cambios, commits adelante/atrás, último commit), descargar repos (incluidos privados), actualizarlos (`git pull --ff-only`), borrarlos localmente, configurar la cuenta de `gh` del worker (device flow o token) chatear con un agente principal (un solo chat, con nombre y perfil configurables) usando cualquier API compatible con OpenAI (OpenRouter, Groq, Gemini, Ollama, OpenAI, DeepSeek…), dejar que la IA ejecute comandos en el worker con auto-aprobación según un nivel de confianza, y buscar archivos por nombre en `/home`, `/mnt`, `/opt` y `/media` (en paralelo, con el crate `ignore` de ripgrep/fd, omitiendo `node_modules`, `.git`, `target` y similares).
 
 ## Requisitos
 
@@ -39,7 +39,21 @@ Cada proveedor necesita una `baseUrl` compatible con OpenAI (sin `/chat/completi
 | DeepSeek | `https://api.deepseek.com/v1` |
 | Ollama (en el worker) | `http://localhost:11434/v1` |
 
-`worker.json` se guarda con permisos `600` porque puede contener claves. Las conversaciones quedan en `~/.local/share/ceci/conversations/` del worker (o en `$CECI_DATA_DIR`).
+### Agente principal
+
+Hay un solo chat, con un agente cuyo nombre y perfil se configuran en **Ajustes → Agente principal** (o en `ai.agent` de `worker.json`). El perfil (personalidad, rol, cómo responder) va en el mensaje de sistema de cada pedido. El historial completo se guarda en el worker, pero al modelo sólo se le mandan los últimos `historyLimit` mensajes (40 por defecto). Las configs viejas con `ai.systemPrompt` se migran solas al perfil.
+
+### Comandos de la IA y auto-aprobación
+
+Con `ai.tools.enabled`, la IA puede usar la herramienta `run_command` (tool calling estilo OpenAI). Cada comando pasa por tres capas:
+
+1. **Reglas fijas**: `sudo`, `rm` sobre `/` o `~`, `mkfs`, `dd` a discos, `curl | sh`, `~/.ssh`, la config de ceci o de `gh`, apagar, firewall y usuarios. Siempre se pregunta.
+2. **Modelo juez** (`decisionProviderId` + `decisionModel`): siempre un modelo de decisión, elegible desde Ajustes entre los que lista el proveedor (por ejemplo `liquid/d1.3`, `liquid/d1.3-ultra` o `typesafe/jev-1.16` en OpenRouter): se consulta por la Decisions API (`{baseUrl}/decisions`) y devuelve probabilidades calibradas del nivel de riesgo (0 solo lectura · 1 cambios menores · 2 cambios significativos · 3 peligroso) y de si el comando tiene que ver con el pedido.
+3. **Nivel de confianza** (`trustLevel`, 0–4): aprueba solo si la probabilidad de superar el riesgo permitido es menor al 20% y el comando es relevante. 0 = preguntar siempre, 1 = solo lectura, 2 = cambios menores, 3 = cambios significativos, 4 = todo salvo reglas fijas. Si el juez falla o duda, se pregunta.
+
+Los comandos corren con `bash -c` como el usuario del worker, sin stdin ni sudo, con tiempo máximo (`timeoutSecs`) y salida recortada a 16 KB. Si cancelás la respuesta, se mata el grupo de procesos.
+
+`worker.json` se guarda con permisos `600` porque puede contener claves. El chat del agente principal queda en `~/.local/share/ceci/chat.json` del worker (o en `$CECI_DATA_DIR`).
 
 Las variables de entorno tienen prioridad sobre los archivos: `CECI_CONFIG_DIR`, `CECI_BIND` y `CECI_PORT` en el worker, `CECI_WORKER_URL` en el cliente y `CECI_WORKER_HOST` en el deploy.
 
@@ -65,6 +79,7 @@ Logs del worker: `ssh <host> journalctl --user -u ceci-worker -f`
 - El worker solo escucha en la interfaz de Tailscale. La API no tiene autenticación propia: cualquier dispositivo de tu tailnet que alcance el puerto puede usarla. Limitalo con las ACL de Tailscale si compartís la tailnet.
 - El token de GitHub nunca sale del worker: lo gestiona `gh`. Los `git pull` usan `gh` como helper de credenciales solo para ese comando, sin modificar `~/.gitconfig`.
 - El borrado valida los nombres y la ruta canónica, para no poder salir de `githubRoot`.
+- Los comandos de la IA corren como el usuario del worker (nunca root). Las reglas fijas no se pueden saltear con el nivel de confianza, y la IA no puede leer las claves de ceci ni de `gh` sin tu aprobación.
 - Las claves de IA nunca salen del worker: la API sólo informa si un proveedor tiene clave. Las respuestas de los modelos se renderizan como Markdown sanitizado con DOMPurify.
 
 ## API del worker
@@ -81,11 +96,15 @@ Logs del worker: `ssh <host> journalctl --user -u ceci-worker -f`
 | POST | `/api/github/login/device`, `/login/token`, `/logout` | cuenta de `gh` |
 | GET | `/api/files/roots` | carpetas de búsqueda disponibles y carpetas omitidas |
 | POST | `/api/files/search` | `{query, roots?, kind?, includeHidden?, limit?}` → resultados |
-| GET | `/api/ai/settings` | proveedores (sin claves), proveedor por defecto, instrucciones globales |
+| GET | `/api/ai/settings` | proveedores (sin claves), proveedor por defecto, perfil del agente, comandos |
 | PUT | `/api/ai/providers`, `/api/ai/defaults` | alta/edición de proveedor, valores por defecto |
 | DELETE | `/api/ai/providers/{id}` | borrar proveedor |
 | GET | `/api/ai/providers/{id}/models` | modelos disponibles (`/models` del proveedor) |
-| GET/POST | `/api/ai/conversations` | listar / crear conversaciones |
-| GET/PATCH/DELETE | `/api/ai/conversations/{id}` | ver / renombrar o cambiar instrucciones / borrar |
-| POST | `/api/ai/conversations/{id}/messages` | enviar mensaje → respuesta en streaming (SSE) |
+| GET | `/api/ai/providers/{id}/decision-models` | modelos de decisión para el juez (`/models?output_modalities=decisions`) |
+| PUT | `/api/ai/agent` | nombre, perfil e historial que recibe el agente principal |
+| GET/DELETE | `/api/ai/chat` | ver / borrar el historial del chat principal |
+| POST | `/api/ai/chat/messages` | enviar mensaje → respuesta en streaming (SSE), con `allowTools` |
+| PUT | `/api/ai/tools` | habilitar comandos, nivel de confianza, modelo de decisión |
+| POST | `/api/ai/tools/evaluate` | evaluar un comando con el juez, sin ejecutarlo |
+| POST | `/api/ai/approvals/{id}` | `{approve}`: responder a un comando que espera aprobación |
 | GET | `/api/jobs`, `/api/events` (SSE) | progreso en vivo |

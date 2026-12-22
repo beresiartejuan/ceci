@@ -1,31 +1,14 @@
-//! Conversaciones guardadas en el worker, un JSON por conversación:
-//! `$CECI_DATA_DIR/conversations/{id}.json`
-//! (por defecto `~/.local/share/ceci/conversations`).
+//! El chat principal, guardado en el worker como un único JSON:
+//! `$CECI_DATA_DIR/chat.json` (por defecto `~/.local/share/ceci/chat.json`).
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
-use ceci_protocol::{Conversation, ConversationSummary};
-
-pub const DEFAULT_TITLE: &str = "Nueva conversación";
+use anyhow::{Context, Result};
+use ceci_protocol::{ChatMessage, Conversation};
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-fn dir() -> PathBuf {
-    let base = std::env::var_os("CECI_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("ceci"));
-    base.join("conversations")
-}
-
-fn path(id: &str) -> Result<PathBuf> {
-    if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-        bail!("id de conversación inválido");
-    }
-    Ok(dir().join(format!("{id}.json")))
 }
 
 pub fn new_id() -> String {
@@ -33,69 +16,89 @@ pub fn new_id() -> String {
     format!("{nanos:x}")
 }
 
-pub fn load(id: &str) -> Result<Conversation> {
-    let text = std::fs::read_to_string(path(id)?).context("la conversación no existe")?;
-    Ok(serde_json::from_str(&text)?)
+fn data_dir() -> PathBuf {
+    std::env::var_os("CECI_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("ceci"))
+}
+
+fn path() -> PathBuf {
+    data_dir().join("chat.json")
+}
+
+/// El chat principal. Si todavía no existe, uno vacío.
+pub fn load() -> Result<Conversation> {
+    match std::fs::read_to_string(path()) {
+        Ok(text) => serde_json::from_str(&text).context("chat.json está dañado"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Conversation::default()),
+        Err(e) => Err(e).context("no se pudo leer el chat"),
+    }
 }
 
 pub fn save(conv: &Conversation) -> Result<()> {
-    let path = path(&conv.id)?;
-    std::fs::create_dir_all(dir())?;
+    let path = path();
+    std::fs::create_dir_all(data_dir())?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(conv)?)?;
     std::fs::rename(&tmp, &path)?;
     Ok(())
 }
 
-pub fn delete(id: &str) -> Result<()> {
-    std::fs::remove_file(path(id)?).context("la conversación no existe")?;
-    Ok(())
+/// Agrega un mensaje al chat guardado.
+pub fn append(message: &ChatMessage) -> Result<()> {
+    let mut conv = load()?;
+    conv.messages.push(message.clone());
+    conv.updated_at = now();
+    save(&conv)
 }
 
-pub fn list() -> Vec<ConversationSummary> {
-    let Ok(entries) = std::fs::read_dir(dir()) else { return Vec::new() };
-    let mut out: Vec<ConversationSummary> = entries
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-        .filter_map(|t| serde_json::from_str::<Conversation>(&t).ok())
-        .map(|c| ConversationSummary {
-            id: c.id,
-            title: c.title,
-            updated_at: c.updated_at,
-            message_count: c.messages.len(),
-            model: c.model,
-        })
-        .collect();
-    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    out
-}
-
-/// Título a partir del primer mensaje: una línea, hasta 60 caracteres.
-pub fn title_from(content: &str) -> String {
-    let line = content.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(DEFAULT_TITLE);
-    let mut title: String = line.chars().take(60).collect();
-    if line.chars().count() > 60 {
-        title.push('…');
+/// Los últimos `limit` mensajes, empezando siempre por uno del usuario
+/// para no dejarle al modelo una respuesta suelta sin su pregunta.
+pub fn recent(messages: &[ChatMessage], limit: usize) -> &[ChatMessage] {
+    if messages.len() <= limit {
+        return messages;
     }
-    title
+    let tail = &messages[messages.len() - limit.max(1)..];
+    let start = tail.iter().position(|m| m.role == ceci_protocol::ChatRole::User).unwrap_or(tail.len() - 1);
+    &tail[start..]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ceci_protocol::ChatRole;
 
-    #[test]
-    fn ids_cannot_escape_the_folder() {
-        assert!(path("../etc/passwd").is_err());
-        assert!(path("a/b").is_err());
-        assert!(path("18f3a2b-c").is_ok());
+    fn msg(role: ChatRole, content: &str) -> ChatMessage {
+        ChatMessage {
+            role,
+            content: content.into(),
+            reasoning: None,
+            created_at: 0,
+            provider_id: None,
+            model: None,
+            incomplete: false,
+            error: None,
+            tool_calls: vec![],
+        }
     }
 
     #[test]
-    fn titles_are_one_short_line() {
-        assert_eq!(title_from("\n  Hola mundo \nsegunda"), "Hola mundo");
-        let long = "x".repeat(80);
-        assert_eq!(title_from(&long).chars().count(), 61);
+    fn recent_keeps_short_histories_whole() {
+        let h = vec![msg(ChatRole::User, "a"), msg(ChatRole::Assistant, "b")];
+        assert_eq!(recent(&h, 40).len(), 2);
+    }
+
+    #[test]
+    fn recent_starts_with_a_user_message() {
+        let h = vec![
+            msg(ChatRole::User, "1"),
+            msg(ChatRole::Assistant, "2"),
+            msg(ChatRole::Assistant, "3"),
+            msg(ChatRole::User, "4"),
+            msg(ChatRole::Assistant, "5"),
+        ];
+        let r = recent(&h, 4);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].content, "4");
     }
 }

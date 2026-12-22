@@ -2,9 +2,10 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AiProviderInput,
   AiSettings,
+  CommandEvaluation,
+  ToolSettings,
+  AgentProfile,
   Conversation,
-  ConversationSummary,
-  ConversationUpdate,
   FileSearchRequest,
   FileSearchResponse,
   Job,
@@ -37,20 +38,20 @@ export const api = {
   aiSettings: () => invoke<AiSettings>("ai_settings"),
   aiUpsertProvider: (input: AiProviderInput) => invoke<AiSettings>("ai_upsert_provider", { input }),
   aiDeleteProvider: (id: string) => invoke<AiSettings>("ai_delete_provider", { id }),
-  aiSetDefaults: (defaultProvider: string | null, systemPrompt: string | null) =>
-    invoke<AiSettings>("ai_set_defaults", { defaults: { defaultProvider, systemPrompt } }),
+  aiSetDefaults: (defaultProvider: string | null) =>
+    invoke<AiSettings>("ai_set_defaults", { defaults: { defaultProvider } }),
+  aiSetAgent: (agent: AgentProfile) => invoke<AiSettings>("ai_set_agent", { agent }),
   aiModels: (providerId: string) => invoke<string[]>("ai_models", { providerId }),
-  listConversations: () => invoke<ConversationSummary[]>("list_conversations"),
-  createConversation: (providerId: string | null, model: string | null) =>
-    invoke<Conversation>("create_conversation", { request: { providerId, model } }),
-  getConversation: (id: string) => invoke<Conversation>("get_conversation", { id }),
-  updateConversation: (id: string, update: ConversationUpdate) =>
-    invoke<Conversation>("update_conversation", { id, update }),
-  deleteConversation: (id: string) => invoke<void>("delete_conversation", { id }),
+  getChat: () => invoke<Conversation>("get_chat"),
+  clearChat: () => invoke<void>("clear_chat"),
   chatSend: (
     requestId: string,
-    conversationId: string,
-    message: { content: string; providerId: string; model: string; temperature: number | null },
-  ) => invoke<void>("chat_send", { requestId, conversationId, message }),
+    message: { content: string; providerId: string; model: string; temperature: number | null; allowTools: boolean },
+  ) => invoke<void>("chat_send", { requestId, message }),
   chatCancel: (requestId: string) => invoke<void>("chat_cancel", { requestId }),
+  aiDecisionModels: (providerId: string) => invoke<string[]>("ai_decision_models", { providerId }),
+  aiSetTools: (tools: ToolSettings) => invoke<AiSettings>("ai_set_tools", { tools }),
+  aiEvaluateCommand: (command: string, request: string | null) =>
+    invoke<CommandEvaluation>("ai_evaluate_command", { request: { command, request } }),
+  aiAnswerApproval: (id: string, approve: boolean) => invoke<void>("ai_answer_approval", { id, approve }),
 };
