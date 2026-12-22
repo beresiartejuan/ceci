@@ -8,14 +8,45 @@
   import { formatGb } from "./format";
   import Icon from "./Icon.svelte";
   import SettingsSection from "./SettingsSection.svelte";
-  import type { SandboxSettings } from "./types";
+  import { QUAD9_DNS, type SandboxSettings } from "./types";
 
-  type Form = Required<SandboxSettings>;
+  type Form = Required<Omit<SandboxSettings, "proxy">> & { proxy: string };
+  type DnsMode = "quad9" | "system" | "custom";
 
-  const DEFAULTS: Form = { isolate: true, writable: [], limits: true, memoryMaxMb: 4096, cpuPercent: 80, tasksMax: 1024 };
+  const DEFAULTS: Form = {
+    isolate: true,
+    writable: [],
+    dns: [...QUAD9_DNS],
+    proxy: "",
+    noProxy: "localhost,127.0.0.1,::1",
+    limits: true,
+    memoryMaxMb: 4096,
+    cpuPercent: 80,
+    tasksMax: 1024,
+  };
 
   function norm(s: SandboxSettings | null | undefined): Form {
-    return { ...DEFAULTS, ...s, writable: [...(s?.writable ?? [])] };
+    return {
+      ...DEFAULTS,
+      ...s,
+      writable: [...(s?.writable ?? [])],
+      dns: [...(s?.dns ?? DEFAULTS.dns)],
+      proxy: s?.proxy ?? "",
+    };
+  }
+
+  const sameList = (a: string[], b: string[]) => a.join(",") === b.join(",");
+  const parseDns = (text: string) => text.split(/[\s,]+/).filter(Boolean);
+
+  // El DNS se elige con un modo; el texto sólo cuenta en "propio".
+  let dnsMode = $state<DnsMode>("quad9");
+  let dnsText = $state("");
+
+  /** Carga una config en el formulario. */
+  function load(s: Form) {
+    form = s;
+    dnsMode = sameList(s.dns, QUAD9_DNS) ? "quad9" : s.dns.length ? "custom" : "system";
+    dnsText = dnsMode === "custom" ? s.dns.join(", ") : "";
   }
 
   const nf = (n: number) => n.toLocaleString("es-AR", { maximumFractionDigits: 1 });
@@ -25,7 +56,14 @@
 
   let saved = $derived(chat.settings ? norm(chat.settings.tools?.sandbox) : null);
   $effect(() => {
-    if (saved && !form) form = norm(saved);
+    if (saved && !form) load(norm(saved));
+  });
+
+  // El modo y el texto del DNS se reflejan en el formulario.
+  $effect(() => {
+    const dns = dnsMode === "quad9" ? [...QUAD9_DNS] : dnsMode === "system" ? [] : parseDns(dnsText);
+    const f = untrack(() => form);
+    if (f && !sameList(untrack(() => f.dns), dns)) f.dns = dns;
   });
 
   // Prueba real con la config guardada cada vez que se abre la sección.
@@ -45,6 +83,11 @@
     if (!(mem >= 512)) return "La memoria tiene que ser de al menos 0,5 GB.";
     if (!(cpu >= 10 && cpu <= 100)) return "La CPU tiene que estar entre 10 y 100 %.";
     if (!(tasks >= 64 && tasks <= 32768)) return "Los procesos tienen que estar entre 64 y 32768.";
+    if (dnsMode === "custom" && !form.dns.length) return "Escribí al menos un servidor DNS, o elegí otra opción.";
+    if (form.dns.length > 3) return "Como máximo 3 servidores DNS.";
+    const proxy = form.proxy.trim();
+    if (proxy && !/^(https?|socks5h?):\/\/\S+$/.test(proxy))
+      return "El proxy tiene que ser una URL como http://host:puerto o socks5h://host:puerto.";
     return null;
   });
 
@@ -72,6 +115,8 @@
         api.aiSetSandbox({
           ...form!,
           writable: form!.writable.map((p) => p.trim()).filter(Boolean),
+          proxy: form!.proxy.trim() || null,
+          noProxy: form!.noProxy.trim(),
           memoryMaxMb: Math.round(Number(form!.memoryMaxMb)),
           cpuPercent: Math.round(Number(form!.cpuPercent)),
           tasksMax: Math.round(Number(form!.tasksMax)),
@@ -81,7 +126,7 @@
     saving = false;
     if (s) {
       chat.settings = s;
-      form = norm(s.tools.sandbox);
+      load(norm(s.tools.sandbox));
       app.refreshSandbox();
     }
   }
@@ -137,6 +182,16 @@
           <span class="ok"><Icon name="check" size={13} /></span> un comando de prueba corrió bien
         {/if}
         <span class="faint">(con la config guardada)</span>
+      </dd>
+      <dt>DNS</dt>
+      <dd>
+        {#if app.sandboxLoading}
+          <span class="faint"><Icon name="loader" size={13} class="spin" /> probando…</span>
+        {:else if status.dnsError}
+          <span class="bad"><Icon name="alert" size={13} /></span> {status.dnsError}
+        {:else}
+          <span class="ok"><Icon name="check" size={13} /></span> resuelve bien desde adentro
+        {/if}
       </dd>
     </dl>
     {#if status.testError && !app.sandboxLoading}
@@ -201,6 +256,43 @@
         <button class="btn sm" onclick={addPath}><Icon name="plus" size={13} /> Agregar carpeta</button>
       </div>
     </div>
+  </SettingsSection>
+
+  <SettingsSection icon="globe" title="Red">
+    {#snippet description()}
+      Sólo para los comandos de la IA; el resto del servidor no cambia. El DNS necesita el aislamiento activado. Ninguno
+      de los dos es infranqueable: un programa puede conectarse directo a una IP o ignorar el proxy.
+    {/snippet}
+    <div class={["net", { off: !form.isolate }]}>
+      <label class="field">
+        <span>DNS</span>
+        <select class="input" bind:value={dnsMode}>
+          <option value="quad9">Quad9 — bloquea dominios de malware (recomendado)</option>
+          <option value="system">El del sistema</option>
+          <option value="custom">Propio</option>
+        </select>
+      </label>
+      {#if dnsMode === "custom"}
+        <input class="input mono" bind:value={dnsText} placeholder="1.1.1.2, 1.0.0.2" aria-label="Servidores DNS propios" />
+        <p class="faint small">Hasta 3 IPs, separadas por comas.</p>
+      {:else if dnsMode === "quad9"}
+        <p class="faint small mono">{QUAD9_DNS.join(" · ")}</p>
+      {/if}
+    </div>
+    <label class="field">
+      <span>Proxy <span class="faint small">opcional</span></span>
+      <input class="input mono" bind:value={form.proxy} placeholder="http://127.0.0.1:3128" />
+    </label>
+    {#if form.proxy.trim()}
+      <label class="field">
+        <span>Sin proxy para</span>
+        <input class="input mono" bind:value={form.noProxy} placeholder="localhost,127.0.0.1,::1" />
+      </label>
+      <p class="faint small">
+        Se pasa en <span class="mono">HTTP_PROXY</span>, <span class="mono">HTTPS_PROXY</span> y
+        <span class="mono">ALL_PROXY</span>: lo respetan curl, wget, pip, npm, git por https y apt.
+      </p>
+    {/if}
   </SettingsSection>
 
   <SettingsSection icon="sliders" title="Límites de recursos">
@@ -289,7 +381,7 @@
   </SettingsSection>
 
   <div class="actions">
-    {#if dirty}<button class="btn" onclick={() => (form = saved ? norm(saved) : form)}>Descartar</button>{/if}
+    {#if dirty}<button class="btn" onclick={() => saved && load(norm(saved))}>Descartar</button>{/if}
     <button class="btn primary" onclick={save} disabled={!dirty || saving || badPaths.length > 0 || !!rangeError}>
       {#if saving}<Icon name="loader" size={14} class="spin" />{/if} Guardar
     </button>
@@ -297,6 +389,22 @@
 {/if}
 
 <style>
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-bottom: 10px;
+    font-size: 13px;
+  }
+  .net {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-bottom: 6px;
+  }
+  .net.off {
+    opacity: 0.55;
+  }
   .small {
     font-size: 12px;
     line-height: 1.5;

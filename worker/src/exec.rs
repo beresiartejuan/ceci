@@ -123,6 +123,7 @@ pub async fn run(
     cmd.args(&argv[1..])
         .env_clear()
         .envs(KEEP_ENV.iter().filter_map(|k| std::env::var_os(k).map(|v| (*k, v))))
+        .envs(crate::sandbox::proxy_env(sandbox))
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -212,6 +213,9 @@ mod tests {
     const NO_SANDBOX: SandboxSettings = SandboxSettings {
         isolate: false,
         writable: Vec::new(),
+        dns: Vec::new(),
+        proxy: None,
+        no_proxy: String::new(),
         limits: false,
         memory_max_mb: 0,
         cpu_percent: 0,

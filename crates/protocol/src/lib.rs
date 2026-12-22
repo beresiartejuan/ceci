@@ -493,6 +493,19 @@ pub struct SandboxSettings {
     /// Carpetas extra con escritura además del HOME (por ejemplo un disco en `/mnt`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writable: Vec<String>,
+    /// Servidores DNS de adentro del aislamiento (hasta 3 IPs; por defecto
+    /// Quad9, que bloquea dominios de malware). Vacío = los del sistema.
+    #[serde(default = "default_dns")]
+    pub dns: Vec<String>,
+    /// Proxy para los comandos (`http://`, `https://`, `socks5://` o
+    /// `socks5h://`): se pasa en `HTTP(S)_PROXY` y `ALL_PROXY`. Lo respetan
+    /// curl, wget, pip, npm, git por https, apt…; no es obligatorio para
+    /// programas que lo ignoren.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// Hosts que no pasan por el proxy (`NO_PROXY`).
+    #[serde(default = "default_no_proxy")]
+    pub no_proxy: String,
     /// Aplicar los límites de memoria, CPU y procesos.
     #[serde(default = "yes")]
     pub limits: bool,
@@ -507,6 +520,15 @@ pub struct SandboxSettings {
     pub tasks_max: u32,
 }
 
+/// Quad9 (con bloqueo de malware), IPv4 e IPv6.
+pub const QUAD9_DNS: [&str; 3] = ["9.9.9.9", "149.112.112.112", "2620:fe::fe"];
+
+fn default_dns() -> Vec<String> {
+    QUAD9_DNS.iter().map(|s| s.to_string()).collect()
+}
+fn default_no_proxy() -> String {
+    "localhost,127.0.0.1,::1".into()
+}
 fn default_memory_mb() -> u32 {
     4096
 }
@@ -522,6 +544,9 @@ impl Default for SandboxSettings {
         Self {
             isolate: true,
             writable: Vec::new(),
+            dns: default_dns(),
+            proxy: None,
+            no_proxy: default_no_proxy(),
             limits: true,
             memory_max_mb: default_memory_mb(),
             cpu_percent: default_cpu_percent(),
@@ -543,6 +568,8 @@ pub struct SandboxStatus {
     pub memory_total_mb: u64,
     /// Prueba real con la config actual: `None` si anduvo, o el error.
     pub test_error: Option<String>,
+    /// Prueba de DNS desde adentro (resolver un dominio): `None` si anduvo.
+    pub dns_error: Option<String>,
 }
 
 fn default_trust() -> u8 {

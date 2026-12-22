@@ -173,12 +173,26 @@ async fn ai_sandbox_status(State(st): State<AppState>) -> ApiResult<SandboxStatu
     let test_error = (r.exit_code != Some(0) || r.output.trim() != "ok").then(|| {
         Some(r.output.trim().to_string()).filter(|o| !o.is_empty()).unwrap_or_else(|| "la prueba falló".into())
     });
+    // DNS: resolver un dominio conocido desde adentro, con la config actual.
+    let dns = exec::run(
+        "getent ahosts debian.org >/dev/null && echo ok",
+        &home,
+        std::time::Duration::from_secs(15),
+        std::future::pending(),
+        &settings,
+    )
+    .await;
+    let dns_error = (dns.output.trim() != "ok").then(|| {
+        let via = if settings.dns.is_empty() { "el DNS del sistema".to_string() } else { settings.dns.join(", ") };
+        format!("no se pudo resolver debian.org desde adentro con {via}")
+    });
     Ok(Json(SandboxStatus {
         bwrap,
         systemd_run: sandbox::systemd_run_path().is_some(),
         cpus: sandbox::cpus(),
         memory_total_mb: sandbox::memory_total_mb(),
         test_error,
+        dns_error,
     }))
 }
 

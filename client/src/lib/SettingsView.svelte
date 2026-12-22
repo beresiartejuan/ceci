@@ -14,6 +14,7 @@
   import AiProviders from "./AiProviders.svelte";
   import AiTools from "./AiTools.svelte";
   import AiSandbox from "./AiSandbox.svelte";
+  import { QUAD9_DNS } from "./types";
 
   type Level = "ok" | "warn" | "off";
 
@@ -93,6 +94,8 @@
       if (sb) {
         const parts = [sb.limits ? `${formatGb(sb.memoryMaxMb)} · ${sb.cpuPercent} % CPU` : "Sin límites"];
         if (!sb.isolate) parts.push("sin aislar");
+        else if (sb.dns?.length) parts.push(sb.dns.join(",") === QUAD9_DNS.join(",") ? "DNS Quad9" : "DNS propio");
+        if (sb.proxy) parts.push("proxy");
         sandbox.summary = parts.join(" · ");
         sandbox.level = sb.isolate || sb.limits ? "ok" : "off";
         const s = app.sandbox;
@@ -100,6 +103,7 @@
         if (s && sb.isolate && !s.bwrap) note = "Falta bubblewrap";
         else if (s && sb.limits && !s.systemdRun) note = "Falta systemd-run";
         else if (s?.testError) note = "La prueba falló";
+        else if (s?.dnsError) note = "El DNS no responde";
         if (note) Object.assign(sandbox, { level: "warn", note });
       }
     }

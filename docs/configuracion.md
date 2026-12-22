@@ -20,6 +20,9 @@ Casi todo se cambia desde la app, en **Ajustes**, y el worker lo guarda en `work
 |---|---|---|
 | `isolate` | `true` | Correr cada comando con bubblewrap |
 | `writable` | `[]` | Carpetas extra con escritura además del HOME (rutas absolutas, nunca del sistema) |
+| `dns` | Quad9 | DNS de adentro: hasta 3 IPs (`[]` = el del sistema) |
+| `proxy` | — | Proxy para los comandos (`http://`, `https://`, `socks5://`, `socks5h://`) |
+| `noProxy` | `localhost,127.0.0.1,::1` | Hosts que no pasan por el proxy |
 | `limits` | `true` | Aplicar los límites con `systemd-run --user --scope` |
 | `memoryMaxMb` | `4096` | Memoria máxima del comando y sus hijos, sin swap |
 | `cpuPercent` | `80` | Tope de CPU en % del procesador entero |

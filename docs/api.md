@@ -49,7 +49,7 @@ HTTP + JSON (`camelCase`) sobre Tailscale; los tipos están en [`crates/protocol
 | GET | `/api/ai/providers/{id}/decision-models` | modelos de decisión para el juez |
 | PUT | `/api/ai/agent` | nombre, perfil, `contextLimit`, `compactAt` |
 | PUT | `/api/ai/tools` | habilitar comandos, nivel de confianza, juez, carpeta y tiempo máximo (ignora `sandbox`: se guarda con la ruta siguiente) |
-| GET | `/api/ai/sandbox` | `{bwrap, systemdRun, cpus, memoryTotalMb, testError}`: versión de bubblewrap (o `null`), si hay `systemd-run` para los límites, núcleos y RAM del worker, y el error de una prueba real con la config guardada (`null` = anduvo) |
+| GET | `/api/ai/sandbox` | `{bwrap, systemdRun, cpus, memoryTotalMb, testError, dnsError}`: versión de bubblewrap (o `null`), si hay `systemd-run` para los límites, núcleos y RAM del worker, y el error de una prueba real con la config guardada y de una resolución de DNS desde adentro (`null` = anduvo) |
 | PUT | `/api/ai/sandbox` | `{isolate, writable?, limits, memoryMaxMb, cpuPercent, tasksMax}` → ajustes de IA; valores fuera de rango → 400 `{error}` |
 | POST | `/api/ai/tools/evaluate` | `{command, request?}` → `{approved, by, reason, rule, flags, risk, error}`: qué pasaría con un comando (lista de vigilancia + juez), sin ejecutarlo |
 

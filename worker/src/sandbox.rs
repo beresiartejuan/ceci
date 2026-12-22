@@ -13,14 +13,20 @@
 //!   mueren todos sus hijos, aunque se hayan ido a segundo plano) y la config
 //!   de ceci (claves de API) oculta. El HOME y las carpetas extra quedan con
 //!   escritura; la red, disponible.
+//! - **DNS y proxy propios**: adentro se monta un `resolv.conf` generado
+//!   (por defecto Quad9, que bloquea dominios de malware) sobre el del
+//!   sistema, sin tocar la máquina; y si hay proxy configurado, va en
+//!   `HTTP(S)_PROXY`/`ALL_PROXY`. Ninguno de los dos es infranqueable: un
+//!   programa puede conectarse por IP o ignorar el proxy.
 //!
 //! Si una capa está activada pero falta su programa, el comando no corre
 //! (falla cerrado) y el error explica qué instalar o qué desactivar.
 
 use std::ffi::OsString;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use ceci_protocol::SandboxSettings;
 
 /// Prioridad de CPU de los comandos (el default de systemd es 100).
@@ -124,6 +130,12 @@ fn bwrap_args(settings: &SandboxSettings, cwd: &Path) -> Result<Vec<OsString>> {
             push(&[&"--bind", &p, &p]);
         }
     }
+    // DNS propio: se monta encima del resolv.conf real (si es un symlink, sobre su destino).
+    if let Some(files) = dns_files(settings)? {
+        for (generated, target) in files {
+            push(&[&"--ro-bind", &generated, &target]);
+        }
+    }
     // Las claves de ceci no se ven desde adentro.
     for hidden in [crate::config::config_dir(), home.join(".config/ceci")] {
         if hidden.is_dir() {
@@ -132,6 +144,83 @@ fn bwrap_args(settings: &SandboxSettings, cwd: &Path) -> Result<Vec<OsString>> {
     }
     push(&[&"--unshare-pid", &"--unshare-ipc", &"--die-with-parent", &"--new-session", &"--chdir", &cwd]);
     Ok(a)
+}
+
+/// Archivos generados para el DNS de adentro: `(generado, destino real)`.
+/// `None` si se usa el DNS del sistema.
+fn dns_files(settings: &SandboxSettings) -> Result<Option<Vec<(PathBuf, PathBuf)>>> {
+    if settings.dns.is_empty() {
+        return Ok(None);
+    }
+    let Ok(resolv_target) = Path::new("/etc/resolv.conf").canonicalize() else {
+        return Ok(None); // sin resolv.conf no hay dónde montarlo
+    };
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|d| PathBuf::from(d).join("ceci-sandbox"))
+        .unwrap_or_else(|| crate::chats::data_dir().join("sandbox"));
+    std::fs::create_dir_all(&dir).context("no se pudo crear la carpeta del aislamiento")?;
+    let mut files = Vec::new();
+    files.push((write_file(&dir, "resolv.conf", &resolv_conf(&settings.dns))?, resolv_target));
+    // Si el sistema resuelve con systemd-resolved o mDNS, eso no lee el
+    // resolv.conf: adentro se usa sólo `files dns`.
+    if let Ok(nss) = std::fs::read_to_string("/etc/nsswitch.conf")
+        && let Some(fixed) = nsswitch_without_resolvers(&nss)
+        && let Ok(target) = Path::new("/etc/nsswitch.conf").canonicalize()
+    {
+        files.push((write_file(&dir, "nsswitch.conf", &fixed)?, target));
+    }
+    Ok(Some(files))
+}
+
+fn resolv_conf(dns: &[String]) -> String {
+    let mut out = String::from("# Generado por ceci para los comandos de la IA.\n");
+    for ip in dns {
+        out.push_str(&format!("nameserver {ip}\n"));
+    }
+    out.push_str("options edns0 timeout:2 attempts:2\n");
+    out
+}
+
+/// La línea `hosts:` sin `resolve`/`mdns*`, o `None` si no hace falta cambiarla.
+fn nsswitch_without_resolvers(nss: &str) -> Option<String> {
+    let needs = nss.lines().any(|l| {
+        l.trim_start().starts_with("hosts:")
+            && (l.contains("resolve") || l.contains("mdns") || l.contains("myhostname"))
+    });
+    needs.then(|| {
+        nss.lines()
+            .map(|l| if l.trim_start().starts_with("hosts:") { "hosts: files dns" } else { l })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    })
+}
+
+/// Escribe de forma atómica (puede haber dos comandos a la vez).
+fn write_file(dir: &Path, name: &str, content: &str) -> Result<PathBuf> {
+    let path = dir.join(name);
+    if std::fs::read_to_string(&path).is_ok_and(|c| c == content) {
+        return Ok(path);
+    }
+    let tmp = dir.join(format!(".{name}.{}", crate::chats::new_id()));
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// Variables del proxy para el comando.
+pub fn proxy_env(settings: &SandboxSettings) -> Vec<(&'static str, String)> {
+    let Some(proxy) = settings.proxy.as_deref().filter(|p| !p.is_empty()) else { return Vec::new() };
+    let mut env: Vec<(&'static str, String)> =
+        ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]
+            .into_iter()
+            .map(|k| (k, proxy.to_string()))
+            .collect();
+    if !settings.no_proxy.is_empty() {
+        env.push(("NO_PROXY", settings.no_proxy.clone()));
+        env.push(("no_proxy", settings.no_proxy.clone()));
+    }
+    env
 }
 
 /// Valida y normaliza la config que llega de la app.
@@ -166,6 +255,32 @@ pub fn validate(mut s: SandboxSettings) -> Result<SandboxSettings> {
         }
     }
     s.writable = writable;
+
+    let mut dns: Vec<String> = Vec::new();
+    for raw in s.dns.iter().map(|d| d.trim()).filter(|d| !d.is_empty()) {
+        let ip: IpAddr = raw.parse().map_err(|_| anyhow!("{raw} no es una IP válida para DNS"))?;
+        let ip = ip.to_string();
+        if !dns.contains(&ip) {
+            dns.push(ip);
+        }
+    }
+    if dns.len() > 3 {
+        bail!("como máximo 3 servidores DNS (es el límite del sistema)");
+    }
+    s.dns = dns;
+
+    s.proxy = s.proxy.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+    if let Some(p) = &s.proxy {
+        let ok_scheme = ["http://", "https://", "socks5://", "socks5h://"].iter().any(|sch| p.starts_with(sch));
+        if !ok_scheme || p.contains(char::is_whitespace) || p.split_once("://").is_some_and(|(_, rest)| rest.is_empty())
+        {
+            bail!("el proxy tiene que ser una URL como http://host:puerto o socks5h://host:puerto");
+        }
+    }
+    s.no_proxy = s.no_proxy.split(',').map(str::trim).filter(|h| !h.is_empty()).collect::<Vec<_>>().join(",");
+    if s.no_proxy.contains(char::is_whitespace) {
+        bail!("la lista de excepciones del proxy no puede tener espacios");
+    }
     Ok(s)
 }
 
@@ -201,6 +316,37 @@ mod tests {
         assert!(joined.contains("--ro-bind / /"));
         assert!(joined.contains("--unshare-pid"));
         assert!(args.ends_with(&["--".into(), "bash".into(), "-c".into(), "ls".into()]));
+    }
+
+    #[test]
+    fn dns_and_proxy_are_validated() {
+        let s = validate(SandboxSettings {
+            dns: vec![" 9.9.9.9 ".into(), "9.9.9.9".into(), "2620:fe::fe".into()],
+            proxy: Some(" http://127.0.0.1:3128 ".into()),
+            no_proxy: "localhost, 127.0.0.1".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.dns, vec!["9.9.9.9".to_string(), "2620:fe::fe".into()]);
+        assert_eq!(s.proxy.as_deref(), Some("http://127.0.0.1:3128"));
+        assert_eq!(s.no_proxy, "localhost,127.0.0.1");
+        assert!(proxy_env(&s).contains(&("HTTPS_PROXY", "http://127.0.0.1:3128".into())));
+        let four = ["1.1.1.1", "8.8.8.8", "9.9.9.9", "1.0.0.1"].map(String::from).to_vec();
+        assert!(validate(SandboxSettings { dns: four, ..Default::default() }).is_err());
+        assert!(validate(SandboxSettings { dns: vec!["dns.quad9.net".into()], ..Default::default() }).is_err());
+        assert!(validate(SandboxSettings { proxy: Some("ftp://x".into()), ..Default::default() }).is_err());
+        assert!(proxy_env(&SandboxSettings::default()).is_empty());
+    }
+
+    #[test]
+    fn generated_resolver_files() {
+        assert_eq!(
+            resolv_conf(&["9.9.9.9".into()]),
+            "# Generado por ceci para los comandos de la IA.\nnameserver 9.9.9.9\noptions edns0 timeout:2 attempts:2\n"
+        );
+        let nss = "passwd: files\nhosts: files mdns4_minimal [NOTFOUND=return] resolve dns myhostname\n";
+        assert_eq!(nsswitch_without_resolvers(nss).unwrap(), "passwd: files\nhosts: files dns\n");
+        assert!(nsswitch_without_resolvers("hosts: files dns\n").is_none());
     }
 
     #[test]

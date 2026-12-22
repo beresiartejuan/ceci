@@ -19,6 +19,7 @@ ceci está pensado para una sola persona y su propia red. Esto es lo que protege
 - Corren como el usuario del worker, nunca como root, sin stdin y con tiempo máximo.
 - Corren aislados con bubblewrap: el sistema en sólo lectura, `/tmp` propio, procesos aparte (mueren todos con el comando), `~/.config/ceci` oculto (las claves de IA no se ven) y sin las variables de entorno del worker.
 - Tienen límites de memoria (sin swap), CPU y cantidad de procesos (cgroups vía `systemd-run --user --scope`): un comando descontrolado muere en vez de colgar el servidor.
+- Adentro, el DNS es Quad9 (bloquea dominios de malware conocidos) en lugar del del sistema, y se puede configurar un proxy. Es una red de contención, no una barrera: un comando puede conectarse directo a una IP o ignorar el proxy.
 - El aislamiento **no** protege tu HOME ni la red: un comando puede leer y modificar cualquier cosa de tu carpeta personal (y de las carpetas extra con escritura) y conectarse a internet. Lo que frena eso son la lista de vigilancia y el juez.
 - Nunca se te pide aprobación: cada comando se revisa contra una lista de vigilancia de programas peligrosos (borrar, permisos, red y descargas, instalar paquetes, ejecutar scripts, servicios, contenedores…) y rutas sensibles (`~/.ssh`, credenciales, archivos de arranque del shell, carpetas del sistema…). Lo que no toca nada corre directo; lo marcado lo decide solo el modelo juez, según el nivel de confianza.
 - Algunos patrones catastróficos (borrar `/` o `~`, formatear discos, `curl | sh`…) se bloquean siempre, sin consultar al juez.

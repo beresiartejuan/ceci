@@ -217,6 +217,12 @@ export interface SandboxSettings {
   isolate: boolean;
   /** Carpetas extra con escritura además del HOME (rutas absolutas). Se omite si está vacía. */
   writable?: string[];
+  /** DNS de adentro del aislamiento (hasta 3 IPs; por defecto Quad9). Vacío = los del sistema. */
+  dns: string[];
+  /** Proxy para los comandos (http://, https://, socks5:// o socks5h://). Se omite si no hay. */
+  proxy?: string | null;
+  /** Hosts que no pasan por el proxy (NO_PROXY), separados por comas. */
+  noProxy: string;
   /** Aplicar los límites de memoria, CPU y procesos. */
   limits: boolean;
   /** Memoria máxima del comando y sus hijos, en MB (sin swap). */
@@ -236,7 +242,12 @@ export interface SandboxStatus {
   memoryTotalMb: number;
   /** Prueba real con la config guardada: null si anduvo, o el error. */
   testError: string | null;
+  /** Prueba de DNS desde adentro: null si anduvo, o el error. */
+  dnsError: string | null;
 }
+
+/** Quad9, con bloqueo de dominios de malware (IPv4 e IPv6). */
+export const QUAD9_DNS = ["9.9.9.9", "149.112.112.112", "2620:fe::fe"];
 
 export interface RiskAssessment {
   score: number;
