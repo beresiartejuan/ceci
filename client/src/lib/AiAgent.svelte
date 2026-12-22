@@ -45,7 +45,7 @@
 
 <SettingsSection icon="sparkles" title="Agente principal">
   {#snippet description()}
-    Ceci tiene un solo chat con un agente. Su nombre y su perfil (personalidad, rol, cómo responder) van en las instrucciones de sistema de cada mensaje.
+    Ceci tiene un solo chat con un agente. De base es servicial y con iniciativa: resuelve de punta a punta, avisa si ve algo raro en el servidor y te propone el siguiente paso o una rutina. Su nombre y tu perfil (rol, tono, cómo responder) van en las instrucciones de sistema de cada mensaje; si el perfil dice otra cosa, manda el perfil.
   {/snippet}
 
   {#if !form}

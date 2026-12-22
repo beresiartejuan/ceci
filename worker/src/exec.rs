@@ -1,15 +1,18 @@
 //! Ejecución de comandos pedidos por la IA.
 //!
 //! `bash -c` sin terminal ni stdin, en su propio grupo de procesos para poder
-//! matar también a los hijos si se pasa del tiempo o se cancela.
+//! matar también a los hijos si se pasa del tiempo o se cancela, con un
+//! entorno limpio (sin las variables del worker, que pueden tener claves) y,
+//! según la config, aislado y con límites de recursos ([`crate::sandbox`]).
 
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use ceci_protocol::CommandResult;
+use ceci_protocol::{CommandResult, SandboxSettings};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -77,12 +80,49 @@ fn trim_output(raw: &[u8], dropped: bool) -> (String, bool) {
     (format!("{}\n\n[… {omitted} bytes omitidos …]\n\n{}", &text[..head_end], &text[tail_start..]), true)
 }
 
+/// Variables del worker que pasan al comando; el resto (claves de API
+/// incluidas) no.
+const KEEP_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "TZ",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+];
+
 /// Ejecuta el comando. `cancel` se resuelve si hay que abortar.
-pub async fn run(command: &str, cwd: &Path, timeout: Duration, cancel: impl Future<Output = ()>) -> CommandResult {
+pub async fn run(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    cancel: impl Future<Output = ()>,
+    sandbox: &SandboxSettings,
+) -> CommandResult {
     let start = Instant::now();
-    let mut cmd = Command::new("bash");
-    cmd.arg("-c")
-        .arg(command)
+    let failed = |msg: String| CommandResult {
+        exit_code: None,
+        output: msg,
+        truncated: false,
+        timed_out: false,
+        cancelled: false,
+        duration_ms: start.elapsed().as_millis() as u64,
+    };
+    let argv = match crate::sandbox::argv(sandbox, command, cwd) {
+        Ok(a) => a,
+        Err(e) => return failed(format!("{e:#}")),
+    };
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .env_clear()
+        .envs(KEEP_ENV.iter().filter_map(|k| std::env::var_os(k).map(|v| (*k, v))))
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -96,17 +136,9 @@ pub async fn run(command: &str, cwd: &Path, timeout: Duration, cancel: impl Futu
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("DEBIAN_FRONTEND", "noninteractive");
 
-    let failed = |msg: String| CommandResult {
-        exit_code: None,
-        output: msg,
-        truncated: false,
-        timed_out: false,
-        cancelled: false,
-        duration_ms: start.elapsed().as_millis() as u64,
-    };
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return failed(format!("no se pudo iniciar bash: {e}")),
+        Err(e) => return failed(format!("no se pudo iniciar {}: {e}", argv[0].to_string_lossy())),
     };
     let pgid = child.id().map(|id| Pid::from_raw(id as i32));
     let buf = Arc::new(Mutex::new(Capture::default()));
@@ -132,9 +164,18 @@ pub async fn run(command: &str, cwd: &Path, timeout: Duration, cancel: impl Futu
     kill_group();
 
     let capture = std::mem::take(&mut *buf.lock().unwrap());
-    let (output, truncated) = trim_output(&capture.data, capture.dropped);
+    let (mut output, truncated) = trim_output(&capture.data, capture.dropped);
+    let exit_code = status.and_then(|s| s.code());
+    // SIGKILL sin que lo hayamos mandado: casi siempre es el límite de memoria.
+    let killed = exit_code == Some(137) || status.is_some_and(|s| s.signal() == Some(9));
+    if killed && sandbox.limits && !timed_out && !cancelled {
+        output.push_str(&format!(
+            "\n[ceci: el proceso terminó por SIGKILL; probablemente pasó el límite de memoria de {} MB]",
+            sandbox.memory_max_mb
+        ));
+    }
     CommandResult {
-        exit_code: status.and_then(|s| s.code()),
+        exit_code,
         output,
         truncated,
         timed_out,
@@ -168,11 +209,25 @@ pub fn result_for_model(r: &CommandResult) -> String {
 mod tests {
     use super::*;
 
+    const NO_SANDBOX: SandboxSettings = SandboxSettings {
+        isolate: false,
+        writable: Vec::new(),
+        limits: false,
+        memory_max_mb: 0,
+        cpu_percent: 0,
+        tasks_max: 0,
+    };
+
     #[tokio::test]
     async fn runs_and_captures_both_streams() {
-        let r =
-            run("echo hola; echo error >&2; exit 3", Path::new("/tmp"), Duration::from_secs(5), std::future::pending())
-                .await;
+        let r = run(
+            "echo hola; echo error >&2; exit 3",
+            Path::new("/tmp"),
+            Duration::from_secs(5),
+            std::future::pending(),
+            &NO_SANDBOX,
+        )
+        .await;
         assert_eq!(r.exit_code, Some(3));
         assert!(r.output.contains("hola") && r.output.contains("error"));
         assert!(!r.timed_out);
@@ -181,17 +236,28 @@ mod tests {
     #[tokio::test]
     async fn timeout_kills_the_whole_group() {
         let start = Instant::now();
-        let r = run("sleep 30 & sleep 30; wait", Path::new("/tmp"), Duration::from_millis(300), std::future::pending())
-            .await;
+        let r = run(
+            "sleep 30 & sleep 30; wait",
+            Path::new("/tmp"),
+            Duration::from_millis(300),
+            std::future::pending(),
+            &NO_SANDBOX,
+        )
+        .await;
         assert!(r.timed_out);
         assert!(start.elapsed() < Duration::from_secs(5), "no debería esperar a los hijos");
     }
 
     #[tokio::test]
     async fn cancel_stops_the_command() {
-        let r =
-            run("sleep 30", Path::new("/tmp"), Duration::from_secs(60), tokio::time::sleep(Duration::from_millis(200)))
-                .await;
+        let r = run(
+            "sleep 30",
+            Path::new("/tmp"),
+            Duration::from_secs(60),
+            tokio::time::sleep(Duration::from_millis(200)),
+            &NO_SANDBOX,
+        )
+        .await;
         assert!(r.cancelled);
     }
 

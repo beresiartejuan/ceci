@@ -2,29 +2,27 @@
   import Icon from "./Icon.svelte";
   import type { ToolCallRecord } from "./types";
 
-  let {
-    call,
-    awaiting = false,
-    onanswer,
-  }: { call: ToolCallRecord; awaiting?: boolean; onanswer?: (approve: boolean) => void } = $props();
+  let { call }: { call: ToolCallRecord } = $props();
 
   const RISK = ["solo lectura", "cambios menores", "cambios significativos", "peligroso"];
 
   let d = $derived(call.decision);
   let r = $derived(call.result);
   let running = $derived(!!d?.approved && !r);
-  let evaluating = $derived(d?.by === "pending" && !awaiting);
+  let evaluating = $derived(d?.by === "pending");
+  let flags = $derived(d?.flags ?? []);
   let failed = $derived(!!r && (r.exitCode !== 0 || r.timedOut || r.cancelled));
   let open = $state(false);
 
   let status = $derived.by((): { text: string; kind: string } => {
     if (!d) return { text: "pedido", kind: "" };
-    if (evaluating) return { text: "evaluando riesgo…", kind: "" };
-    if (awaiting) return { text: "esperando tu aprobación", kind: "warn" };
+    if (evaluating) return { text: "evaluando…", kind: "" };
     if (!d.approved) {
       const why: Record<string, string> = {
-        user: "rechazado",
-        timeout: "sin respuesta",
+        judge: "bloqueado por el juez",
+        blocked: "bloqueado",
+        user: "rechazado por vos",
+        timeout: "nadie lo aprobó a tiempo",
         cancelled: "cancelado",
         invalid: "inválido",
       };
@@ -38,6 +36,19 @@
       kind: failed ? "danger" : "accent",
     };
   });
+
+  /** Quién lo dejó correr (sólo si se aprobó). */
+  const APPROVED_BY: Partial<Record<string, string>> = {
+    screen: "sin riesgos detectados",
+    judge: "aprobado por el juez",
+    auto: "aprobado solo",
+    user: "aprobado por vos",
+  };
+  let approvedBy = $derived(d?.approved ? (APPROVED_BY[d.by] ?? null) : null);
+  // Bloqueado o rechazado (no se ejecutó).
+  let denied = $derived(!!d && !d.approved && d.by !== "pending");
+  // En chats viejos la regla fija obligaba a preguntar; ahora bloquea.
+  let ruleLabel = $derived(d?.by === "user" || d?.by === "timeout" ? "Regla fija" : "Regla absoluta");
 
   const MEMORY: Record<string, { label: string; arg: string }> = {
     remember: { label: "Guardó en la memoria", arg: "text" },
@@ -77,7 +88,7 @@
     {/if}
   </div>
 {:else}
-<div class={["tool", { awaiting }]}>
+<div class={["tool", { denied }]}>
   <div class="head">
     <Icon name="terminal" size={14} />
     <code class="cmd">{call.command ?? call.name}</code>
@@ -87,8 +98,8 @@
 
   <div class="meta">
     {#if call.cwd}<span class="mono faint">{call.cwd}</span>{/if}
-    {#if d && d.by !== "pending" && d.approved}
-      <span class="faint">· {d.by === "auto" ? "aprobado solo" : "aprobado por vos"}</span>
+    {#if approvedBy}
+      <span class="faint" title={d?.reason || undefined}>· {approvedBy}</span>
     {/if}
     {#if d?.risk}
       <span class="faint" title={`Probabilidades: ${d.risk.probabilities.map((p, i) => `${RISK[i]} ${(p * 100).toFixed(0)}%`).join(", ")}`}>
@@ -99,15 +110,19 @@
     {#if r}<span class="faint">· {fmtMs(r.durationMs)}</span>{/if}
   </div>
 
-  {#if d && (awaiting || (!d.approved && d.by !== "pending"))}
-    <p class="reason">{d.rule ? `Regla fija: ${d.rule}` : d.reason}</p>
+  {#if flags.length}
+    <div class="flags" title="Por qué lo marcó la lista de vigilancia">
+      <Icon name="shield" size={11} />
+      {#each flags as f}<span class="badge warn flag">{f}</span>{/each}
+    </div>
   {/if}
 
-  {#if awaiting}
-    <div class="ask">
-      <button class="btn sm" onclick={() => onanswer?.(false)}><Icon name="x" size={13} /> Rechazar</button>
-      <button class="btn sm primary" onclick={() => onanswer?.(true)}><Icon name="check" size={13} /> Ejecutar</button>
-    </div>
+  {#if d && denied}
+    <p class="reason">
+      <strong>No se ejecutó.</strong>
+      {d.reason}
+      {#if d.rule && !d.reason.includes(d.rule)}<span class="rule">{ruleLabel}: <span class="mono">{d.rule}</span></span>{/if}
+    </p>
   {/if}
 
   {#if r}
@@ -131,9 +146,8 @@
     margin: 8px 0;
     font-size: 13px;
   }
-  .tool.awaiting {
-    border-color: var(--warn);
-    box-shadow: 0 0 0 3px var(--warn-soft);
+  .tool.denied {
+    border-left: 2px solid var(--danger);
   }
   .tool.mem {
     background: transparent;
@@ -187,11 +201,30 @@
     font-size: 12.5px;
     color: var(--text-dim);
   }
-  .ask {
+  .reason strong {
+    color: var(--danger);
+    font-weight: 600;
+  }
+  .rule {
+    display: block;
+    margin-top: 2px;
+    font-size: 11.5px;
+    color: var(--text-faint);
+  }
+  .flags {
     display: flex;
-    justify-content: flex-end;
-    gap: 6px;
-    margin-top: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    margin-top: 6px;
+  }
+  .flags > :global(svg) {
+    color: var(--warn);
+  }
+  .flag {
+    height: 18px;
+    font-size: 11px;
+    padding: 0 6px;
   }
   .toggle {
     all: unset;

@@ -12,8 +12,9 @@ HTTP + JSON (`camelCase`) sobre Tailscale; los tipos están en [`crates/protocol
 | GET | `/api/status` | host, versión, git, gh, disco |
 | GET/PUT | `/api/config` | carpeta raíz de repos |
 | GET | `/api/jobs` | operaciones en curso (clone, pull, login) |
-| GET | `/api/events` | eventos en vivo (SSE): `job`, `reposChanged`, `authChanged`, `configChanged` |
-| POST | `/api/system/poweroff` | `{ "password": "…" }` de sudo; 204 si se apaga, 403 si la contraseña es incorrecta |
+| GET | `/api/events` | eventos en vivo (SSE): `job`, `reposChanged`, `authChanged`, `configChanged`, `routinesChanged`, `chatChanged`, `routineStarted {id, name}`, `routineFinished {id, name, ok, error}` |
+| POST | `/api/system/poweroff` | `{ "password": "…" }` de sudo; primero valida la contraseña, después corre las rutinas `powerOff` (hasta ~3 minutos) y apaga. 204 si se apaga, 403 si la contraseña es incorrecta |
+| POST | `/api/app/opened` | la app se abrió (una vez por arranque) → `{firstOfDay, routines}`; dispara las rutinas `appOpened` y `firstOpenOfDay` |
 
 ## Repos y GitHub
 
@@ -47,9 +48,10 @@ HTTP + JSON (`camelCase`) sobre Tailscale; los tipos están en [`crates/protocol
 | GET | `/api/ai/providers/{id}/models` | modelos del proveedor |
 | GET | `/api/ai/providers/{id}/decision-models` | modelos de decisión para el juez |
 | PUT | `/api/ai/agent` | nombre, perfil, `contextLimit`, `compactAt` |
-| PUT | `/api/ai/tools` | habilitar comandos, nivel de confianza, juez, carpeta y tiempo máximo |
-| POST | `/api/ai/tools/evaluate` | `{command, request?}`: evaluar un comando con el juez, sin ejecutarlo |
-| POST | `/api/ai/approvals/{id}` | `{approve}`: responder a un comando que espera aprobación |
+| PUT | `/api/ai/tools` | habilitar comandos, nivel de confianza, juez, carpeta y tiempo máximo (ignora `sandbox`: se guarda con la ruta siguiente) |
+| GET | `/api/ai/sandbox` | `{bwrap, systemdRun, cpus, memoryTotalMb, testError}`: versión de bubblewrap (o `null`), si hay `systemd-run` para los límites, núcleos y RAM del worker, y el error de una prueba real con la config guardada (`null` = anduvo) |
+| PUT | `/api/ai/sandbox` | `{isolate, writable?, limits, memoryMaxMb, cpuPercent, tasksMax}` → ajustes de IA; valores fuera de rango → 400 `{error}` |
+| POST | `/api/ai/tools/evaluate` | `{command, request?}` → `{approved, by, reason, rule, flags, risk, error}`: qué pasaría con un comando (lista de vigilancia + juez), sin ejecutarlo |
 
 ## IA: chat
 
@@ -61,7 +63,20 @@ HTTP + JSON (`camelCase`) sobre Tailscale; los tipos están en [`crates/protocol
 | GET | `/api/ai/chat/context` | `{tokens, limit, compactAt}` estimados |
 | POST | `/api/ai/chat/compact` | compactar ya el historial viejo |
 
-Eventos del stream del chat (`type`): `context`, `compacting`, `compacted`, `recalled`, `delta`, `reasoning`, `toolCall`, `approvalRequired`, `stepDone`, `done`, `error`.
+Eventos del stream del chat (`type`): `context`, `compacting`, `compacted`, `recalled`, `delta`, `reasoning`, `toolCall`, `stepDone`, `done`, `error`.
+
+## Rutinas
+
+| Método | Ruta | |
+|---|---|---|
+| GET | `/api/routines` | listar rutinas (con `nextRun` y `lastRun`) |
+| POST | `/api/routines` | `{name, task, trigger, enabled}` → rutina creada |
+| PUT | `/api/routines/{id}` | `{name, task, trigger, enabled}` → rutina editada |
+| DELETE | `/api/routines/{id}` | borrar (204) |
+| POST | `/api/routines/{id}/run` | ejecutar ya, en segundo plano (204); si el chat está ocupado, espera |
+| POST | `/api/routines/preview` | disparador → `{description, next}` (próximas ejecuciones en segundos Unix); 400 si el cron es inválido o la fecha ya pasó |
+
+`trigger` (`type`): `{type: "schedule", cron}` (5 campos, hora local del worker), `{type: "once", at}` (segundos Unix) o `{type: "event", event}` con `workerStarted`, `appOpened`, `firstOpenOfDay` o `powerOff`. Ver [Rutinas y eventos](agente.md#rutinas-y-eventos).
 
 ## IA: memoria
 

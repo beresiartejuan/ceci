@@ -159,10 +159,29 @@ pub struct DeviceCode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum WorkerEvent {
-    Job { job: Job },
+    Job {
+        job: Job,
+    },
     ReposChanged,
     AuthChanged,
     ConfigChanged,
+    /// Se creó, cambió o borró una rutina (o cambió su próxima ejecución).
+    RoutinesChanged,
+    /// El chat cambió sin que el cliente lo pidiera (una rutina respondió):
+    /// hay que volver a cargarlo.
+    ChatChanged,
+    /// Una rutina empezó a correr en el chat principal.
+    RoutineStarted {
+        id: String,
+        name: String,
+    },
+    /// Terminó una rutina (`error` si falló).
+    RoutineFinished {
+        id: String,
+        name: String,
+        ok: bool,
+        error: Option<String>,
+    },
 }
 
 // ---------------------------------------------------------------- búsqueda de archivos
@@ -428,7 +447,8 @@ impl std::fmt::Debug for PowerOff {
     }
 }
 
-/// Niveles de confianza: cuanto más alto, más comandos se aprueban solos.
+/// Niveles de confianza: cuanto más alto, más riesgo le tolera el juez a los
+/// comandos marcados por la lista de vigilancia.
 pub const TRUST_LEVELS: u8 = 5;
 
 /// Herramientas de la IA (por ahora: ejecutar comandos en el worker).
@@ -438,7 +458,9 @@ pub struct ToolSettings {
     /// La IA puede pedir ejecutar comandos.
     #[serde(default)]
     pub enabled: bool,
-    /// 0 = preguntar siempre … 4 = aprobar todo salvo reglas fijas.
+    /// Qué riesgo tolera el juez en los comandos marcados por la lista de
+    /// vigilancia: 0 = bloquearlos todos (sin consultar al juez) … 4 = todo lo
+    /// que tenga que ver con el pedido. Los comandos sin marcas corren directo.
     #[serde(default = "default_trust")]
     pub trust_level: u8,
     /// Modelo de decisión que evalúa el riesgo de cada comando (por ejemplo
@@ -452,10 +474,79 @@ pub struct ToolSettings {
     pub default_cwd: Option<String>,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
+    /// Aislamiento y límites de recursos de los comandos.
+    #[serde(default)]
+    pub sandbox: SandboxSettings,
+}
+
+/// Cómo corren los comandos de la IA: aislados con bubblewrap y con límites
+/// de recursos (cgroups vía `systemd-run --user --scope`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxSettings {
+    /// Aislar con bubblewrap: el sistema en sólo lectura, `/tmp` propio,
+    /// procesos aparte (mueren todos con el comando) y la config de ceci
+    /// oculta. El HOME y las carpetas de `writable` quedan con escritura; la
+    /// red, disponible.
+    #[serde(default = "yes")]
+    pub isolate: bool,
+    /// Carpetas extra con escritura además del HOME (por ejemplo un disco en `/mnt`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writable: Vec<String>,
+    /// Aplicar los límites de memoria, CPU y procesos.
+    #[serde(default = "yes")]
+    pub limits: bool,
+    /// Memoria máxima del comando y todos sus hijos, en MB (sin swap).
+    #[serde(default = "default_memory_mb")]
+    pub memory_max_mb: u32,
+    /// Tope de CPU en % del procesador entero (todos los núcleos).
+    #[serde(default = "default_cpu_percent")]
+    pub cpu_percent: u8,
+    /// Procesos e hilos simultáneos como máximo.
+    #[serde(default = "default_tasks_max")]
+    pub tasks_max: u32,
+}
+
+fn default_memory_mb() -> u32 {
+    4096
+}
+fn default_cpu_percent() -> u8 {
+    80
+}
+fn default_tasks_max() -> u32 {
+    1024
+}
+
+impl Default for SandboxSettings {
+    fn default() -> Self {
+        Self {
+            isolate: true,
+            writable: Vec::new(),
+            limits: true,
+            memory_max_mb: default_memory_mb(),
+            cpu_percent: default_cpu_percent(),
+            tasks_max: default_tasks_max(),
+        }
+    }
+}
+
+/// Qué soporta el worker para aislar comandos (`GET /api/ai/sandbox`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxStatus {
+    /// Versión de bubblewrap, si está instalado.
+    pub bwrap: Option<String>,
+    /// Hay `systemd-run` y un manager de usuario para los límites.
+    pub systemd_run: bool,
+    /// Núcleos y memoria total del worker (para los controles).
+    pub cpus: u32,
+    pub memory_total_mb: u64,
+    /// Prueba real con la config actual: `None` si anduvo, o el error.
+    pub test_error: Option<String>,
 }
 
 fn default_trust() -> u8 {
-    1
+    2
 }
 fn default_timeout() -> u64 {
     60
@@ -470,6 +561,7 @@ impl Default for ToolSettings {
             decision_model: None,
             default_cwd: None,
             timeout_secs: default_timeout(),
+            sandbox: SandboxSettings::default(),
         }
     }
 }
@@ -493,13 +585,20 @@ pub struct RiskAssessment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DecisionBy {
-    /// Esperando la respuesta del usuario.
+    /// Evaluándose.
     Pending,
-    /// Aprobado solo, según el nivel de confianza.
+    /// No tocó nada de la lista de vigilancia: corrió directo.
+    Screen,
+    /// Estaba en la lista de vigilancia y lo decidió el juez.
+    Judge,
+    /// Bloqueado sin consultar al juez: regla absoluta, nivel de confianza 0
+    /// o juez no disponible.
+    Blocked,
+    /// Herramienta interna que no toca el sistema (memoria, rutinas).
     Auto,
-    /// Lo decidió el usuario.
+    /// Histórico: lo decidía el usuario (chats viejos).
     User,
-    /// Nadie respondió a tiempo.
+    /// Histórico: nadie respondía a tiempo (chats viejos).
     Timeout,
     /// Se canceló la respuesta.
     Cancelled,
@@ -513,9 +612,13 @@ pub struct ToolDecision {
     pub approved: bool,
     pub by: DecisionBy,
     pub reason: String,
-    /// Regla fija que obligó a preguntar, si hubo.
+    /// Regla absoluta que lo bloqueó, si hubo (en chats viejos: la regla fija
+    /// que obligó a preguntar).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// Por qué lo marcó la lista de vigilancia (vacío: no tocó nada).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk: Option<RiskAssessment>,
 }
@@ -553,11 +656,6 @@ pub struct ToolCallRecord {
     pub output: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApprovalAnswer {
-    pub approve: bool,
-}
-
 /// Prueba del juez de comandos (Ajustes → "Probar").
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -569,9 +667,11 @@ pub struct EvaluateCommand {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandEvaluation {
-    pub auto_approve: bool,
+    pub approved: bool,
+    pub by: DecisionBy,
     pub reason: String,
     pub rule: Option<String>,
+    pub flags: Vec<String>,
     pub risk: Option<RiskAssessment>,
     pub error: Option<String>,
 }
@@ -618,6 +718,10 @@ pub struct ChatMessage {
     /// anterior: el modelo recibe el resumen y lo que sigue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionInfo>,
+    /// Si está, este mensaje (rol `user`) no lo escribió el usuario: es la
+    /// tarea de una rutina que se disparó sola.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine: Option<RoutineRef>,
 }
 
 impl ChatMessage {
@@ -636,6 +740,7 @@ impl ChatMessage {
             tool_calls: Vec::new(),
             recalled: Vec::new(),
             compaction: None,
+            routine: None,
         }
     }
 }
@@ -715,11 +820,6 @@ pub enum ChatStreamEvent {
     Recalled {
         hits: Vec<MemoryHit>,
     },
-    /// Hace falta que el usuario apruebe o rechace el comando.
-    ApprovalRequired {
-        approval_id: String,
-        call: ToolCallRecord,
-    },
     /// Terminó un paso intermedio (texto + herramientas); sigue otro.
     StepDone {
         message: ChatMessage,
@@ -730,6 +830,132 @@ pub enum ChatStreamEvent {
     Error {
         error: String,
     },
+}
+
+// ---------------------------------------------------------------- rutinas
+
+/// Eventos de ceci que pueden disparar rutinas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AppEvent {
+    /// Arrancó el worker (por ejemplo, al prender el servidor).
+    WorkerStarted,
+    /// Se abrió la app de escritorio.
+    AppOpened,
+    /// Se abrió la app por primera vez en el día.
+    FirstOpenOfDay,
+    /// Se pidió apagar el servidor desde la app: corre antes de apagar.
+    PowerOff,
+}
+
+impl AppEvent {
+    pub const ALL: [AppEvent; 4] = [Self::WorkerStarted, Self::AppOpened, Self::FirstOpenOfDay, Self::PowerOff];
+
+    /// Descripción corta, en español.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WorkerStarted => "al arrancar el servidor",
+            Self::AppOpened => "cada vez que se abre la app",
+            Self::FirstOpenOfDay => "la primera vez que se abre la app en el día",
+            Self::PowerOff => "al apagar el servidor desde la app",
+        }
+    }
+}
+
+/// Cuándo corre una rutina.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum RoutineTrigger {
+    /// Expresión cron de 5 campos (`minuto hora día mes día-de-semana`), en la
+    /// hora local del worker. Ej.: `0 9 * * 1-5` = días hábiles a las 9.
+    Schedule { cron: String },
+    /// Una sola vez, en este momento (segundos Unix); después se desactiva.
+    Once { at: u64 },
+    /// Cuando pasa un evento de ceci.
+    Event { event: AppEvent },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RoutineOrigin {
+    /// La creó el usuario desde la app.
+    #[default]
+    User,
+    /// La creó el agente (herramienta `create_routine`).
+    Agent,
+}
+
+/// Una tarea que el agente principal hace solo, por horario o por evento.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Routine {
+    pub id: String,
+    pub name: String,
+    /// Qué tiene que hacer el agente: le llega como pedido en el chat.
+    pub task: String,
+    pub trigger: RoutineTrigger,
+    pub enabled: bool,
+    #[serde(default)]
+    pub created_by: RoutineOrigin,
+    pub created_at: u64,
+    /// Próxima ejecución (segundos Unix), si es por horario o una vez y está activa.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<RoutineRun>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineRun {
+    pub started_at: u64,
+    /// Vacío mientras corre.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Alta o edición de una rutina.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineInput {
+    pub name: String,
+    pub task: String,
+    pub trigger: RoutineTrigger,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+/// Marca en el chat de un mensaje que disparó una rutina.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineRef {
+    pub id: String,
+    pub name: String,
+    /// Qué la disparó, legible ("todos los días a las 09:00", "al apagar el servidor"…).
+    pub cause: String,
+}
+
+/// Vista previa de un disparador (`POST /api/routines/preview`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutinePreview {
+    /// Descripción legible ("todos los días a las 09:00").
+    pub description: String,
+    /// Próximas ejecuciones (segundos Unix; hasta 3). Vacío para eventos.
+    pub next: Vec<u64>,
+}
+
+/// Respuesta de `POST /api/app/opened`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppOpened {
+    /// Es la primera vez que se abre la app hoy (hora local del worker).
+    pub first_of_day: bool,
+    /// Rutinas que se dispararon.
+    pub routines: usize,
 }
 
 // ---------------------------------------------------------------- errores

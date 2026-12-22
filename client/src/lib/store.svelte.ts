@@ -2,10 +2,23 @@
 
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
+import { chat } from "./chat.svelte";
 import { errorMessage } from "./format";
-import type { Job, LocalRepo, RemoteRepo, Settings, WorkerEvent, WorkerStatus } from "./types";
+import type {
+  Job,
+  LocalRepo,
+  RemoteRepo,
+  Routine,
+  SandboxStatus,
+  Settings,
+  WorkerEvent,
+  WorkerStatus,
+} from "./types";
 
-export type View = "local" | "github" | "files" | "chat" | "settings";
+export type View = "local" | "github" | "files" | "chat" | "routines" | "settings";
+
+/** Secciones de Ajustes (null = la grilla de accesos rápidos). */
+export type SettingsTab = "worker" | "repos" | "github" | "providers" | "agent" | "memory" | "tools" | "sandbox";
 
 interface Toast {
   id: number;
@@ -15,6 +28,8 @@ interface Toast {
 
 class AppStore {
   view = $state<View>("local");
+  /** Sección abierta en Ajustes; se conserva al cambiar de vista. */
+  settingsTab = $state<SettingsTab | null>(null);
   settings = $state<Settings | null>(null);
   connected = $state<boolean | null>(null);
   status = $state<WorkerStatus | null>(null);
@@ -33,6 +48,19 @@ class AppStore {
 
   /** Operaciones en curso (clone, pull, login). Las terminadas se avisan con un toast y se descartan. */
   jobs = $state<Job[]>([]);
+
+  routines = $state<Routine[]>([]);
+  routinesLoading = $state(false);
+  routinesError = $state<string | null>(null);
+  /** Ya se avisó al worker que se abrió la app (una vez por arranque). */
+  private openedSent = false;
+
+  /** Qué soporta el worker para aislar comandos (con una prueba real). */
+  sandbox = $state<SandboxStatus | null>(null);
+  sandboxLoading = $state(false);
+  sandboxError = $state<string | null>(null);
+  private sandboxSeq = 0;
+
   toasts = $state<Toast[]>([]);
   private toastId = 0;
 
@@ -44,12 +72,13 @@ class AppStore {
     this.settings = await api.getSettings();
     if (!this.settings.workerUrl) {
       // Primer arranque: hay que decirle al cliente dónde está el worker.
-      this.view = "settings";
+      this.openSettings("worker");
       this.connected = false;
     }
     await listen<{ connected: boolean }>("connection", (e) => {
       const was = this.connected;
       this.connected = e.payload.connected;
+      if (e.payload.connected) this.notifyOpened();
       if (e.payload.connected && was !== true) this.refreshAll();
     });
     await listen<WorkerEvent>("worker-event", (e) => this.onEvent(e.payload));
@@ -74,7 +103,40 @@ class AppStore {
       case "configChanged":
         this.refreshStatus();
         break;
+      case "routinesChanged":
+        this.refreshRoutines();
+        break;
+      case "chatChanged":
+        // `loadChat` no hace nada mientras llega una respuesta pedida desde acá.
+        chat.loadChat();
+        break;
+      case "routineStarted":
+        chat.routine = { id: ev.id, name: ev.name };
+        this.toast("info", `${chat.agentName} está corriendo la rutina «${ev.name}»`);
+        break;
+      case "routineFinished":
+        if (!chat.routine || chat.routine.id === ev.id) chat.routine = null;
+        if (ev.ok) this.toast("ok", `${chat.agentName} terminó la rutina «${ev.name}»: el resultado está en el chat`);
+        else this.toast("error", `La rutina «${ev.name}» falló${ev.error ? `: ${ev.error}` : ""}`);
+        chat.loadChat();
+        this.refreshRoutines();
+        break;
     }
+  }
+
+  /** Avisa al worker que se abrió la app, la primera vez que hay conexión. */
+  private notifyOpened() {
+    if (this.openedSent) return;
+    this.openedSent = true;
+    api
+      .appOpened()
+      .then((r) => console.info("app abierta:", r))
+      .catch((e) => {
+        const msg = errorMessage(e);
+        console.warn("no se pudo avisar que se abrió la app:", msg);
+        // Si ni siquiera llegó al worker, se reintenta en la próxima conexión.
+        if (msg.startsWith("no se pudo conectar")) this.openedSent = false;
+      });
   }
 
   upsertJob(job: Job) {
@@ -102,6 +164,7 @@ class AppStore {
     if (!this.settings?.workerUrl) return;
     await this.refreshStatus();
     this.refreshRepos();
+    this.refreshRoutines(true);
     api.listJobs().then((j) => (this.jobs = j.filter((x) => x.state.type === "running"))).catch(() => {});
     if (this.view === "github") this.refreshRemote();
   }
@@ -110,6 +173,7 @@ class AppStore {
     try {
       this.status = await api.status();
       this.connected = true;
+      this.notifyOpened();
     } catch (e) {
       this.status = null;
       this.connected = false;
@@ -128,6 +192,26 @@ class AppStore {
     }
   }
 
+  /**
+   * Recarga las rutinas. Una que empezó y no terminó está corriendo: el chat
+   * queda ocupado. Con `sync` (al reconectar) también se libera si ya no hay
+   * ninguna, por si se perdió el evento de fin.
+   */
+  async refreshRoutines(sync = false) {
+    this.routinesLoading = true;
+    try {
+      this.routines = await api.listRoutines();
+      this.routinesError = null;
+      const running = this.routines.find((r) => r.lastRun && !r.lastRun.finishedAt);
+      if (running) chat.routine = { id: running.id, name: running.name };
+      else if (sync) chat.routine = null;
+    } catch (e) {
+      this.routinesError = errorMessage(e);
+    } finally {
+      this.routinesLoading = false;
+    }
+  }
+
   async refreshRemote() {
     if (!this.status?.gh.loggedIn) return;
     this.remoteLoading = true;
@@ -143,6 +227,30 @@ class AppStore {
       this.remoteError = errorMessage(e);
     } finally {
       this.remoteLoading = false;
+    }
+  }
+
+  /** Abre Ajustes en una sección (o en la grilla de accesos rápidos). */
+  openSettings(tab: SettingsTab | null = null) {
+    this.settingsTab = tab;
+    this.view = "settings";
+  }
+
+  /** Pide el estado del aislamiento; si se pide de nuevo, gana la última respuesta. */
+  async refreshSandbox() {
+    if (!this.connected) return;
+    const seq = ++this.sandboxSeq;
+    this.sandboxLoading = true;
+    try {
+      const st = await api.aiSandboxStatus();
+      if (seq !== this.sandboxSeq) return;
+      this.sandbox = st;
+      this.sandboxError = null;
+    } catch (e) {
+      if (seq !== this.sandboxSeq) return;
+      this.sandboxError = errorMessage(e);
+    } finally {
+      if (seq === this.sandboxSeq) this.sandboxLoading = false;
     }
   }
 

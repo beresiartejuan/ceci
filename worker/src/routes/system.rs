@@ -15,7 +15,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::state::{ApiResult, AppError, AppState, modify_config};
-use crate::{cmd, config, gh, power};
+use crate::{cmd, config, gh, power, routines};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -83,21 +83,46 @@ async fn sse_events(State(st): State<AppState>) -> Sse<impl Stream<Item = Result
 
 async fn power_off(State(st): State<AppState>, Json(req): Json<PowerOff>) -> Result<StatusCode, AppError> {
     let password = zeroize::Zeroizing::new(req.password);
-    let Ok(_lock) = st.powering_off.try_lock() else {
+    let Ok(lock) = st.powering_off.clone().try_lock_owned() else {
         return Err(AppError(StatusCode::CONFLICT, "ya hay un apagado en curso".into()));
     };
-    match power::poweroff(password).await {
-        Ok(()) => {
-            tracing::warn!("apagando el worker a pedido del cliente");
-            Ok(StatusCode::NO_CONTENT)
+    let pending = st.routines.for_event(AppEvent::PowerOff);
+    if pending.is_empty() {
+        power::poweroff(password).await.map_err(power_error)?;
+        tracing::warn!("apagando el worker a pedido del cliente");
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    // Hay rutinas de apagado: se verifica la contraseña ya (para responder
+    // 403 si está mal) y se apaga cuando terminen, con un tope de tiempo.
+    power::check(&password).await.map_err(power_error)?;
+    tracing::warn!("apagado pedido: primero {} rutina(s) de apagado", pending.len());
+    tokio::spawn(async move {
+        let _lock = lock;
+        let run_all = async {
+            for r in pending {
+                routines::run(&st, r, AppEvent::PowerOff.label().to_string()).await;
+            }
+        };
+        if tokio::time::timeout(routines::POWER_OFF_BUDGET, run_all).await.is_err() {
+            tracing::warn!("las rutinas de apagado tardaron demasiado: se apaga igual");
         }
-        Err(power::PowerError::WrongPassword) => {
+        match power::poweroff(password).await {
+            Ok(()) => tracing::warn!("apagando el worker a pedido del cliente"),
+            Err(e) => tracing::error!("no se pudo apagar: {}", power_error(e).1),
+        }
+    });
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn power_error(e: power::PowerError) -> AppError {
+    match e {
+        power::PowerError::WrongPassword => {
             tracing::warn!("intento de apagado con contraseña incorrecta");
-            Err(AppError(StatusCode::FORBIDDEN, "contraseña de sudo incorrecta".into()))
+            AppError(StatusCode::FORBIDDEN, "contraseña de sudo incorrecta".into())
         }
-        Err(power::PowerError::NotAllowed) => {
-            Err(AppError(StatusCode::FORBIDDEN, "el usuario del worker no puede usar sudo para apagar".into()))
+        power::PowerError::NotAllowed => {
+            AppError(StatusCode::FORBIDDEN, "el usuario del worker no puede usar sudo para apagar".into())
         }
-        Err(power::PowerError::Other(e)) => Err(AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))),
+        power::PowerError::Other(e) => AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     }
 }

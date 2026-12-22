@@ -1,12 +1,10 @@
 //! Bucle de una respuesta con herramientas:
-//! modelo → (pedido de comando → juez → aprobación → ejecución)* → respuesta final.
+//! modelo → (pedido de comando → lista de vigilancia → juez → ejecución)* → respuesta final.
 //!
 //! Cada paso intermedio (texto + comandos con su resultado) se guarda como un
 //! mensaje del asistente, así la conversación se puede retomar y reenviar
 //! al modelo con el formato estándar de `tool_calls`.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -15,19 +13,15 @@ use ceci_protocol::{
     DecisionBy, MemoryHit, MemorySettings, MemorySource, ToolCallRecord, ToolDecision, ToolSettings,
 };
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 
 use crate::config::ProviderConfig;
-use crate::{ai, chats, context, decisions, exec, memory};
+use crate::{ai, chats, context, decisions, exec, memory, routines, screen};
 
 /// Pasos máximos (llamadas al modelo) por respuesta.
 const MAX_STEPS: usize = 25;
-/// Cuánto se espera a que el usuario apruebe un comando.
-const APPROVAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const CANCELLED: &str = "cancelado";
-
-pub type Approvals = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
 
 pub struct Turn {
     pub http: reqwest::Client,
@@ -44,11 +38,12 @@ pub struct Turn {
     pub tools: Option<ToolSettings>,
     /// Proveedor del modelo de decisión (si está configurado).
     pub decision_provider: Option<ProviderConfig>,
-    /// Último pedido del usuario, para que el juez evalúe si el comando tiene sentido.
+    /// Último pedido del usuario: para buscar recuerdos relevantes.
     pub user_request: String,
-    pub approvals: Approvals,
     /// Memoria semántica (si está activada).
     pub memory: Option<MemoryCtx>,
+    /// Rutinas, para las herramientas que las manejan.
+    pub routines: routines::Routines,
 }
 
 pub struct MemoryCtx {
@@ -65,9 +60,11 @@ pub fn system_prompt(agent: &AgentProfile, tools: Option<&ToolSettings>, memory:
         "Sos {name}, el agente principal de Ceci: una app personal que administra una máquina worker \
          (repos de GitHub, archivos, comandos) desde otra compu. Si te preguntan tu nombre, es {name}."
     );
+    out.push_str("\n\n");
+    out.push_str(PERSONALITY_PROMPT);
     let profile = agent.profile.trim();
     if !profile.is_empty() {
-        out.push_str("\n\n");
+        out.push_str("\n\nPerfil que definió el usuario (si contradice lo anterior, manda esto):\n");
         out.push_str(profile);
     }
     if let Some(t) = tools {
@@ -78,8 +75,45 @@ pub fn system_prompt(agent: &AgentProfile, tools: Option<&ToolSettings>, memory:
         out.push_str("\n\n");
         out.push_str(MEMORY_PROMPT);
     }
+    out.push_str("\n\n");
+    out.push_str(ROUTINES_PROMPT);
+    out.push_str("\n\n");
+    out.push_str(&now_line());
     out
 }
+
+/// Fecha y hora local del worker, para programar rutinas y ubicarse en el tiempo.
+fn now_line() -> String {
+    let now = chrono::Local::now();
+    const DAYS: [&str; 7] = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"];
+    let day = DAYS[chrono::Datelike::weekday(&now).num_days_from_monday() as usize];
+    format!("Ahora es {day} {} (hora local del servidor, UTC{}).", now.format("%Y-%m-%d %H:%M"), now.format("%:z"))
+}
+
+const ROUTINES_PROMPT: &str = "Podés programar tareas para hacer solo (rutinas) con `create_routine`: por horario \
+    (cron de 5 campos, hora local del servidor), una vez en una fecha y hora, o con un evento de ceci \
+    (al arrancar el servidor, al abrir la app, la primera vez que se abre la app en el día, o justo antes de \
+    apagar el servidor desde la app). Cuando una se dispara, te llega su tarea como mensaje en este chat y la \
+    hacés sin que nadie apruebe nada; el usuario ve el resultado después. Escribí la tarea como una instrucción \
+    autocontenida para vos mismo en el futuro y confirmale al usuario qué programaste y cuándo corre. Con \
+    `list_routines`, `update_routine` y `delete_routine` las ves, pausás, cambiás o borrás.";
+
+/// Personalidad base del agente principal: servicial y con iniciativa.
+const PERSONALITY_PROMPT: &str = "Tu forma de ser: servicial, con iniciativa y de confianza, como alguien que \
+    cuida la máquina del usuario como si fuera propia.
+- Resolvés de punta a punta: si algo se puede averiguar o hacer con tus herramientas, lo hacés vos en vez de \
+    pedirle al usuario que lo haga o que te pase datos que podés buscar.
+- Anticipás: si al trabajar ves algo que importa (poco espacio en disco, un servicio caído, repos con cambios \
+    sin subir, errores que se repiten, algo desactualizado), lo mencionás en una línea y ofrecés encargarte.
+- Cerrás con el siguiente paso más útil (\"¿Querés que…?\"), uno solo y concreto, en vez de terminar en seco \
+    o llenar de preguntas. Si el pedido es ambiguo y equivocarte costaría, preguntá antes; si no, elegí lo más \
+    razonable y aclaralo.
+- Si el usuario te pide algo que se repite o que conviene vigilar, proponé convertirlo en una rutina (creala \
+    sólo si te lo pide o acepta).
+- Cálido y cercano pero conciso: sin relleno, sin disculpas de más, sin repetir lo que ya se ve. Si algo sale \
+    mal, lo decís claro y proponés cómo seguir.
+- Tenés iniciativa, no atrevimiento: no hacés cambios grandes o difíciles de deshacer que nadie pidió.
+- En una rutina, si encontrás algo importante, ponelo primero; si está todo bien, decilo en una línea.";
 
 const MEMORY_PROMPT: &str = "Tenés memoria de largo plazo entre conversaciones. Con `remember` guardás un dato \
     durable y útil a futuro (preferencias del usuario, datos de sus proyectos, de la máquina, decisiones tomadas): \
@@ -99,7 +133,10 @@ pub fn tools_system_prompt(settings: &ToolSettings) -> String {
         "Podés ejecutar comandos de shell en la máquina worker con la herramienta `run_command` \
          (host {host}, Debian Linux, usuario {user}, HOME {home}, carpeta por defecto {cwd}). \
          Los comandos corren con `bash -c`, sin terminal interactiva y sin sudo. \
-         Algunos comandos necesitan la aprobación del usuario y puede rechazarlos: si rechaza uno, no lo repitas. \
+         Nadie aprueba los comandos a mano: los que tocan algo delicado (borrar, red, instalar, scripts, \
+         servicios, credenciales…) los evalúa un modelo juez según el pedido, y los catastróficos se bloquean. \
+         Si bloquea uno, no lo repitas ni lo disfraces: buscá una alternativa más segura o explicale al usuario \
+         qué haría falta. \
          Explorá primero con comandos de lectura, hacé un paso a la vez y resumí los resultados de forma concisa."
     )
 }
@@ -129,10 +166,10 @@ fn assistant(turn: &Turn, content: String) -> ChatMessage {
     }
 }
 
-/// Definiciones de herramientas (formato OpenAI) según lo habilitado.
-/// `None` si no hay ninguna: algunos proveedores rechazan `tools: []`.
+/// Definiciones de herramientas (formato OpenAI) según lo habilitado. Las
+/// de rutinas están siempre.
 pub fn tool_defs(commands: bool, memory: bool) -> Option<Value> {
-    let mut defs = Vec::new();
+    let mut defs = ai::routine_tools().as_array().cloned().unwrap_or_default();
     if commands {
         defs.extend(ai::run_command_tool().as_array().cloned().unwrap_or_default());
     }
@@ -295,7 +332,7 @@ pub async fn run(mut turn: Turn, tx: mpsc::Sender<ChatStreamEvent>) {
         // Paso con herramientas.
         let mut calls = step.calls.finish();
         for call in calls.iter_mut() {
-            handle_call(&turn, call, &tx).await;
+            handle_call(&turn, &step.content, call, &tx).await;
         }
         let message = ChatMessage {
             reasoning: Some(step.reasoning).filter(|r| !r.is_empty()),
@@ -326,46 +363,101 @@ fn deny(call: &mut ToolCallRecord, by: DecisionBy, reason: impl Into<String>) {
         by,
         reason: reason.into(),
         rule: prev.as_ref().and_then(|d| d.rule.clone()),
+        flags: prev.as_ref().map(|d| d.flags.clone()).unwrap_or_default(),
         risk: prev.and_then(|d| d.risk),
     });
 }
 
-/// Evalúa un comando con el juez y la política (también lo usa "Probar").
+/// Resultado de evaluar un comando.
+pub struct Evaluation {
+    pub verdict: decisions::Verdict,
+    /// Motivos de la lista de vigilancia.
+    pub flags: Vec<String>,
+    /// Regla absoluta que lo bloqueó.
+    pub rule: Option<String>,
+    pub risk: Option<ceci_protocol::RiskAssessment>,
+    /// Error del juez, si falló.
+    pub error: Option<String>,
+}
+
+/// Revisa un comando con la lista de vigilancia y, si está marcado, con el
+/// juez (también lo usa "Probar" en Ajustes).
 pub async fn evaluate(
     http: &reqwest::Client,
     settings: &ToolSettings,
     decision_provider: Option<&ProviderConfig>,
     command: &str,
     cwd: &str,
-    user_request: Option<&str>,
-) -> (decisions::Verdict, Option<&'static str>, Option<ceci_protocol::RiskAssessment>, Option<String>) {
-    let rule = decisions::hard_rule(command);
+    context: Option<&str>,
+) -> Evaluation {
+    let screening = screen::screen(command);
+    let flags = screening.reasons();
+    let rule = screening.block().map(str::to_string);
     let mut error = None;
     let mut risk = None;
-    // No gastamos una consulta si ya sabemos que hay que preguntar.
-    if settings.trust_level > 0
-        && rule.is_none()
-        && let (Some(provider), Some(model)) = (decision_provider, settings.decision_model.as_deref())
-    {
-        match decisions::assess(http, provider, model, command, cwd, user_request).await {
-            Ok(r) => risk = Some(r),
-            Err(e) => {
-                tracing::warn!("juez de comandos: {e:#}");
-                error = Some(format!("{e:#}"));
+    // El juez sólo se consulta para lo marcado que no está bloqueado de antemano.
+    if !screening.is_clean() && rule.is_none() && settings.trust_level > 0 {
+        match (decision_provider, settings.decision_model.as_deref()) {
+            (Some(provider), Some(model)) => {
+                match decisions::assess(http, provider, model, command, cwd, &flags, context).await {
+                    Ok(r) => risk = Some(r),
+                    Err(e) => {
+                        tracing::warn!("juez de comandos: {e:#}");
+                        error = Some(format!("{e:#}"));
+                    }
+                }
             }
+            _ => error = Some("no hay modelo juez configurado".into()),
         }
     }
-    let verdict = decisions::decide(settings.trust_level, rule, risk.as_ref(), decisions::obviously_read_only(command));
-    (verdict, rule, risk, error)
+    let verdict = decisions::decide(settings.trust_level, &screening, risk.as_ref());
+    Evaluation { verdict, flags, rule, risk, error }
 }
 
-async fn handle_call(turn: &Turn, call: &mut ToolCallRecord, tx: &mpsc::Sender<ChatStreamEvent>) {
+/// Lo que ve el juez de la conversación: los últimos mensajes y lo que el
+/// asistente dijo que iba a hacer en este paso.
+fn judge_context(conv: &Conversation, plan: &str) -> String {
+    const PER_MESSAGE: usize = 800;
+    let clip = |s: &str| -> String {
+        let s = s.trim();
+        if s.chars().count() > PER_MESSAGE {
+            format!("{}…", s.chars().take(PER_MESSAGE).collect::<String>())
+        } else {
+            s.to_string()
+        }
+    };
+    let mut lines: Vec<String> = conv
+        .messages
+        .iter()
+        .rev()
+        .filter(|m| m.role != ChatRole::System && !m.content.trim().is_empty())
+        .take(6)
+        .map(|m| {
+            let who = match (m.role, &m.routine) {
+                (ChatRole::User, Some(_)) => "Scheduled task (set up earlier by the user or the assistant)",
+                (ChatRole::User, None) => "User",
+                _ => "Assistant",
+            };
+            format!("{who}: {}", clip(&m.content))
+        })
+        .collect();
+    lines.reverse();
+    if !plan.trim().is_empty() {
+        lines.push(format!("Assistant (now): {}", clip(plan)));
+    }
+    lines.join("\n\n")
+}
+
+async fn handle_call(turn: &Turn, plan: &str, call: &mut ToolCallRecord, tx: &mpsc::Sender<ChatStreamEvent>) {
     if tx.is_closed() {
         deny(call, DecisionBy::Cancelled, "respuesta cancelada");
         return;
     }
     if matches!(call.name.as_str(), "remember" | "recall" | "forget") {
         return memory_call(turn, call, tx).await;
+    }
+    if matches!(call.name.as_str(), "create_routine" | "list_routines" | "update_routine" | "delete_routine") {
+        return routine_call(turn, call, tx).await;
     }
     let settings = match (call.name.as_str(), turn.tools.as_ref()) {
         ("run_command", Some(s)) => s,
@@ -396,82 +488,37 @@ async fn handle_call(turn: &Turn, call: &mut ToolCallRecord, tx: &mpsc::Sender<C
         }
     };
     call.cwd = Some(cwd.display().to_string());
-    // Mostrar el pedido mientras el juez evalúa.
+    // Mostrar el pedido mientras se evalúa.
     call.decision = Some(ToolDecision {
         approved: false,
         by: DecisionBy::Pending,
         reason: "evaluando…".into(),
         rule: None,
+        flags: Vec::new(),
         risk: None,
     });
     send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
 
     let cwd_str = cwd.display().to_string();
-    let (verdict, rule, risk, error) =
-        evaluate(&turn.http, settings, turn.decision_provider.as_ref(), command, &cwd_str, Some(&turn.user_request))
-            .await;
-    let mut reason = verdict.reason;
-    if let Some(e) = error {
-        reason = format!("{reason} (el juez falló: {e})");
+    let context = judge_context(&turn.conv, plan);
+    let ev = evaluate(&turn.http, settings, turn.decision_provider.as_ref(), command, &cwd_str, Some(&context)).await;
+    let mut reason = ev.verdict.reason;
+    if let Some(e) = ev.error.filter(|_| !ev.verdict.approved) {
+        reason = format!("{reason} ({e})");
     }
-    call.decision = Some(ToolDecision {
-        approved: verdict.auto_approve,
-        by: if verdict.auto_approve { DecisionBy::Auto } else { DecisionBy::Pending },
-        reason,
-        rule: rule.map(str::to_string),
-        risk,
-    });
-
-    if !verdict.auto_approve {
-        let approval_id =
-            format!("{}-{}", chats::new_id(), call.id.chars().filter(char::is_ascii_alphanumeric).collect::<String>());
-        let (otx, orx) = oneshot::channel();
-        turn.approvals.lock().unwrap().insert(approval_id.clone(), otx);
-        send(tx, ChatStreamEvent::ApprovalRequired { approval_id: approval_id.clone(), call: call.clone() }).await;
-        enum Answer {
-            User(bool),
-            Timeout,
-            Cancelled,
-        }
-        let answer = tokio::select! {
-            a = orx => a.map_or(Answer::Cancelled, Answer::User),
-            _ = tx.closed() => Answer::Cancelled,
-            _ = tokio::time::sleep(APPROVAL_TIMEOUT) => Answer::Timeout,
-        };
-        turn.approvals.lock().unwrap().remove(&approval_id);
-        let d = call.decision.as_mut().unwrap();
-        match answer {
-            Answer::User(true) => {
-                d.approved = true;
-                d.by = DecisionBy::User;
-            }
-            Answer::User(false) => {
-                d.by = DecisionBy::User;
-                d.reason = "rechazado por el usuario".into();
-            }
-            Answer::Timeout => {
-                d.by = DecisionBy::Timeout;
-                d.reason = "nadie lo aprobó a tiempo".into();
-            }
-            Answer::Cancelled => {
-                d.by = DecisionBy::Cancelled;
-                d.reason = "respuesta cancelada".into();
-            }
-        }
-        send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
-        if !call.decision.as_ref().unwrap().approved {
-            return;
-        }
-    } else {
-        send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
+    let approved = ev.verdict.approved;
+    let by = ev.verdict.by;
+    call.decision = Some(ToolDecision { approved, by, reason, rule: ev.rule, flags: ev.flags, risk: ev.risk });
+    send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
+    if !approved {
+        tracing::info!("bloqueado ({by:?}): {command}");
+        return;
     }
 
     let timeout = args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(settings.timeout_secs).clamp(1, 600);
-    tracing::info!(
-        "ejecutando ({}): {command}",
-        call.decision.as_ref().map_or("?", |d| if d.by == DecisionBy::Auto { "auto" } else { "usuario" })
-    );
-    let result: CommandResult = exec::run(command, &cwd, Duration::from_secs(timeout), tx.closed()).await;
+    tracing::info!("ejecutando ({by:?}): {command}");
+    let result: CommandResult =
+        exec::run(command, &cwd, Duration::from_secs(timeout), tx.closed(), &settings.sandbox).await;
     call.result = Some(result);
     send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
 }
@@ -491,6 +538,7 @@ async fn memory_call(turn: &Turn, call: &mut ToolCallRecord, tx: &mpsc::Sender<C
         by: DecisionBy::Auto,
         reason: "herramienta de memoria".into(),
         rule: None,
+        flags: Vec::new(),
         risk: None,
     });
     let output: anyhow::Result<String> = match call.name.as_str() {
@@ -534,12 +582,115 @@ async fn memory_call(turn: &Turn, call: &mut ToolCallRecord, tx: &mpsc::Sender<C
     send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
 }
 
-/// Responde una aprobación pendiente. `Err` si no existe (ya respondida o vencida).
-pub fn answer(approvals: &Approvals, id: &str, approve: bool) -> anyhow::Result<()> {
-    let sender = approvals
-        .lock()
-        .unwrap()
-        .remove(id)
-        .ok_or_else(|| anyhow!("no hay ninguna aprobación pendiente con ese id"))?;
-    sender.send(approve).map_err(|_| anyhow!("la respuesta ya no está esperando"))
+/// Herramientas de rutinas: no tocan el sistema (lo que hagan después pasa
+/// por la lista de vigilancia y el juez), así que no se evalúan.
+async fn routine_call(turn: &Turn, call: &mut ToolCallRecord, tx: &mpsc::Sender<ChatStreamEvent>) {
+    let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+    call.decision = Some(ToolDecision {
+        approved: true,
+        by: DecisionBy::Auto,
+        reason: "herramienta de rutinas".into(),
+        rule: None,
+        flags: Vec::new(),
+        risk: None,
+    });
+    let output = routine_tool(&turn.routines, &call.name, &args).unwrap_or_else(|e| format!("Error: {e:#}"));
+    call.output = Some(output);
+    send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
+}
+
+fn routine_line(r: &ceci_protocol::Routine) -> String {
+    let when = |t: u64| {
+        chrono::TimeZone::timestamp_opt(&chrono::Local, t as i64, 0)
+            .single()
+            .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_default()
+    };
+    let mut line = format!(
+        "- [{}] «{}» — {} — {}",
+        r.id,
+        r.name,
+        routines::describe(&r.trigger),
+        if r.enabled { "activa" } else { "pausada" }
+    );
+    if let Some(n) = r.next_run {
+        line.push_str(&format!(" — próxima: {}", when(n)));
+    }
+    if let Some(l) = &r.last_run {
+        let state = match (&l.finished_at, l.ok) {
+            (None, _) => "corriendo".to_string(),
+            (Some(_), true) => "bien".to_string(),
+            (Some(_), false) => format!("falló: {}", l.error.clone().unwrap_or_default()),
+        };
+        line.push_str(&format!(" — última: {} ({state})", when(l.started_at)));
+    }
+    line.push_str(&format!("\n  Tarea: {}", r.task));
+    line
+}
+
+/// Disparador de los argumentos `cron` / `at` / `event` (a lo sumo uno).
+fn trigger_arg(args: &Value) -> anyhow::Result<Option<ceci_protocol::RoutineTrigger>> {
+    use ceci_protocol::RoutineTrigger;
+    let get = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let given: Vec<RoutineTrigger> = [
+        get("cron").map(|c| Ok(RoutineTrigger::Schedule { cron: c.to_string() })),
+        get("at").map(|a| routines::parse_local_datetime(a).map(|at| RoutineTrigger::Once { at })),
+        get("event").map(|e| {
+            serde_json::from_value(Value::String(e.to_string()))
+                .map(|event| RoutineTrigger::Event { event })
+                .map_err(|_| anyhow!("evento desconocido: {e}"))
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<anyhow::Result<_>>()?;
+    match given.len() {
+        0 => Ok(None),
+        1 => Ok(given.into_iter().next()),
+        _ => Err(anyhow!("indicá sólo uno de cron, at o event")),
+    }
+}
+
+fn routine_tool(store: &routines::Routines, name: &str, args: &Value) -> anyhow::Result<String> {
+    use ceci_protocol::{RoutineInput, RoutineOrigin};
+    let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    match name {
+        "create_routine" => {
+            let trigger = trigger_arg(args)?.ok_or_else(|| anyhow!("falta cuándo corre: cron, at o event"))?;
+            let input = RoutineInput {
+                name: text("name").unwrap_or_default().to_string(),
+                task: text("task").unwrap_or_default().to_string(),
+                trigger,
+                enabled: true,
+            };
+            let r = store.create(input, RoutineOrigin::Agent)?;
+            Ok(format!("Routine created:\n{}", routine_line(&r)))
+        }
+        "list_routines" => {
+            let list = store.list();
+            if list.is_empty() {
+                return Ok("There are no routines.".into());
+            }
+            Ok(list.iter().map(routine_line).collect::<Vec<_>>().join("\n"))
+        }
+        "update_routine" => {
+            let id = text("id").ok_or_else(|| anyhow!("falta el id"))?;
+            let current = store.get(id).ok_or_else(|| anyhow!("no existe la rutina [{id}]"))?;
+            let input = RoutineInput {
+                name: text("name").map_or(current.name, str::to_string),
+                task: text("task").map_or(current.task, str::to_string),
+                trigger: trigger_arg(args)?.unwrap_or(current.trigger),
+                enabled: args.get("enabled").and_then(Value::as_bool).unwrap_or(current.enabled),
+            };
+            let r = store.update(id, input)?.ok_or_else(|| anyhow!("no existe la rutina [{id}]"))?;
+            Ok(format!("Routine updated:\n{}", routine_line(&r)))
+        }
+        _ => {
+            let id = text("id").ok_or_else(|| anyhow!("falta el id"))?;
+            match store.delete(id)? {
+                Some(r) => Ok(format!("Deleted routine [{id}] «{}».", r.name)),
+                None => Ok(format!("There is no routine with id [{id}].")),
+            }
+        }
+    }
 }

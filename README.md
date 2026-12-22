@@ -9,16 +9,17 @@ ceci es una app personal para dos máquinas Linux conectadas por [Tailscale](htt
 - 📁 **Repos de GitHub** — Ver los repos que tenés en el servidor (cuánto pesan, rama, cambios sin subir), descargar nuevos (también privados), actualizarlos y borrarlos. La cuenta de GitHub del servidor se configura desde la app.
 - 🔎 **Buscar archivos** — Encontrá cualquier archivo por nombre en `/home`, `/mnt`, `/opt` y `/media`, en milisegundos, sin que se meta en `node_modules` ni carpetas de build.
 - 🤖 **Un asistente propio** — Un único chat con un agente al que le ponés nombre y personalidad. Funciona con cualquier proveedor compatible con OpenAI: OpenRouter, Groq, Gemini, OpenAI, DeepSeek u Ollama en tu propio servidor.
-  - **Ejecuta comandos** en el servidor por vos. Lo que es seguro se aprueba solo según el nivel de confianza que elijas; lo demás te pide permiso.
+  - **Ejecuta comandos** en el servidor por vos, sin interrumpirte: lo que no toca nada delicado corre directo, y lo que sí lo decide solo un modelo juez según el nivel de confianza que elijas.
   - **Recuerda** lo que le contás entre conversaciones, con una memoria semántica que corre en tu servidor.
   - **No se queda sin contexto**: cuando la conversación crece, resume lo viejo y sigue.
+- ⏰ **Rutinas** — Dale tareas para que haga sola: todos los días a cierta hora, una vez en una fecha, o cuando pasa algo (al abrir la app, la primera vez en el día, al apagar el servidor). Por ejemplo, un resumen del servidor cada mañana o revisar que no queden cambios sin subir antes de apagar. También se las podés pedir en el chat («recordame…», «todos los lunes revisá…») y el resultado te lo deja ahí.
 - ⏻ **Apagar el servidor** desde la app, con tu contraseña de sudo (que no se guarda en ningún lado).
 
 ## Cómo empezar
 
 Necesitás dos máquinas Linux en la misma red de Tailscale, con acceso por SSH del cliente al servidor.
 
-**En el servidor (worker)** alcanza con tener `git`, `gh` y `tailscale`. Para la memoria del asistente, además [Ollama](https://ollama.com) con un modelo de embeddings:
+**En el servidor (worker)** alcanza con tener `git`, `gh`, `tailscale` y `bubblewrap` (`sudo apt install bubblewrap`, para aislar los comandos del asistente). Para la memoria del asistente, además [Ollama](https://ollama.com) con un modelo de embeddings:
 
 ```bash
 ollama pull embeddinggemma:300m
@@ -50,7 +51,7 @@ Para instalarla como aplicación (`.deb` o AppImage): `cd client && pnpm tauri b
 - Ninguna configuración vive en el repo: todo queda en `~/.config/ceci/`.
 - El token de GitHub y las claves de IA nunca salen del servidor.
 - El servidor solo escucha dentro de tu red de Tailscale.
-- Los comandos del asistente corren como tu usuario, nunca como root. Lo delicado (usar `sudo`, tocar tus claves SSH, borrar tu carpeta personal…) siempre te pide permiso, sin importar el nivel de confianza.
+- Los comandos del asistente corren como tu usuario, nunca como root ni con `sudo`, dentro de una caja: no pueden tocar el sistema ni ver la configuración de ceci, y tienen un tope de memoria y CPU para que nada cuelgue el servidor. Lo delicado (tocar tus claves SSH, borrar archivos, instalar cosas…) lo revisa un modelo juez antes de correr, y lo catastrófico (como borrar tu carpeta personal) se bloquea siempre. Sin juez configurado, lo delicado no corre.
 
 ## Documentación
 

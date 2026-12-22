@@ -122,7 +122,11 @@ export type WorkerEvent =
   | { type: "job"; job: Job }
   | { type: "reposChanged" }
   | { type: "authChanged" }
-  | { type: "configChanged" };
+  | { type: "configChanged" }
+  | { type: "routinesChanged" }
+  | { type: "chatChanged" }
+  | { type: "routineStarted"; id: string; name: string }
+  | { type: "routineFinished"; id: string; name: string; ok: boolean; error: string | null };
 
 // ---------------------------------------------------------------- IA
 
@@ -190,12 +194,48 @@ export interface AgentProfile {
 
 export interface ToolSettings {
   enabled: boolean;
-  /** 0 = preguntar siempre … 4 = aprobar todo salvo reglas fijas */
+  /**
+   * Qué riesgo tolera el juez en los comandos marcados por la lista de
+   * vigilancia: 0 = bloquearlos todos (sin consultar al juez) … 4 = todo lo que
+   * tenga que ver con el pedido. Los comandos sin marcas corren directo.
+   */
   trustLevel: number;
   decisionProviderId: string | null;
   decisionModel: string | null;
   defaultCwd: string | null;
   timeoutSecs: number;
+  /** Se guarda aparte con `PUT /api/ai/sandbox`; `PUT /api/ai/tools` lo ignora. */
+  sandbox: SandboxSettings;
+}
+
+/**
+ * Cómo corren los comandos de la IA: aislados con bubblewrap y con límites de
+ * recursos (cgroups vía `systemd-run --user --scope`).
+ */
+export interface SandboxSettings {
+  /** Sistema en sólo lectura, `/tmp` propio, procesos aparte y la config de ceci oculta. */
+  isolate: boolean;
+  /** Carpetas extra con escritura además del HOME (rutas absolutas). Se omite si está vacía. */
+  writable?: string[];
+  /** Aplicar los límites de memoria, CPU y procesos. */
+  limits: boolean;
+  /** Memoria máxima del comando y sus hijos, en MB (sin swap). */
+  memoryMaxMb: number;
+  /** Tope de CPU en % del procesador entero (todos los núcleos). */
+  cpuPercent: number;
+  /** Procesos e hilos simultáneos como máximo. */
+  tasksMax: number;
+}
+
+/** Qué soporta el worker para aislar comandos (`GET /api/ai/sandbox`). */
+export interface SandboxStatus {
+  /** Versión de bubblewrap, o null si no está instalado. */
+  bwrap: string | null;
+  systemdRun: boolean;
+  cpus: number;
+  memoryTotalMb: number;
+  /** Prueba real con la config guardada: null si anduvo, o el error. */
+  testError: string | null;
 }
 
 export interface RiskAssessment {
@@ -207,13 +247,31 @@ export interface RiskAssessment {
   latencyMs: number;
 }
 
-export type DecisionBy = "pending" | "auto" | "user" | "timeout" | "cancelled" | "invalid";
+/**
+ * Quién decidió: `pending` = evaluándose; `screen` = no tocó la lista de
+ * vigilancia y corrió directo; `judge` = lo decidió el juez; `blocked` =
+ * bloqueado sin consultar al juez; `auto` = herramienta interna. `user` y
+ * `timeout` sólo aparecen en chats viejos (cuando se te preguntaba).
+ */
+export type DecisionBy =
+  | "pending"
+  | "screen"
+  | "judge"
+  | "blocked"
+  | "auto"
+  | "user"
+  | "timeout"
+  | "cancelled"
+  | "invalid";
 
 export interface ToolDecision {
   approved: boolean;
   by: DecisionBy;
   reason: string;
+  /** Regla absoluta que lo bloqueó (en chats viejos: la que obligó a preguntar). */
   rule?: string | null;
+  /** Por qué lo marcó la lista de vigilancia (ausente: no tocó nada). */
+  flags?: string[];
   risk?: RiskAssessment | null;
 }
 
@@ -239,9 +297,11 @@ export interface ToolCallRecord {
 }
 
 export interface CommandEvaluation {
-  autoApprove: boolean;
+  approved: boolean;
+  by: DecisionBy;
   reason: string;
   rule: string | null;
+  flags: string[];
   risk: RiskAssessment | null;
   error: string | null;
 }
@@ -262,6 +322,8 @@ export interface ChatMessage {
   recalled?: MemoryHit[];
   /** Si está, el mensaje es el resumen de todo lo anterior. */
   compaction?: CompactionInfo | null;
+  /** Si está, este mensaje no lo escribió el usuario: es la tarea de una rutina. */
+  routine?: RoutineRef | null;
 }
 
 export interface CompactionInfo {
@@ -292,7 +354,6 @@ export type ChatStreamEvent =
   | { type: "compacted"; index: number; message: ChatMessage }
   | { type: "recalled"; hits: MemoryHit[] }
   | { type: "toolCall"; call: ToolCallRecord }
-  | { type: "approvalRequired"; approvalId: string; call: ToolCallRecord }
   | { type: "stepDone"; message: ChatMessage }
   | { type: "done"; message: ChatMessage }
   | { type: "error"; error: string };
@@ -300,4 +361,64 @@ export type ChatStreamEvent =
 export interface ChatStreamPayload {
   requestId: string;
   event: ChatStreamEvent;
+}
+
+// ---------------------------------------------------------------- rutinas
+
+/** Eventos de ceci que pueden disparar rutinas. */
+export type AppEvent = "workerStarted" | "appOpened" | "firstOpenOfDay" | "powerOff";
+
+/** Cuándo corre una rutina. `cron` es de 5 campos en la hora local del worker; `at` en segundos Unix. */
+export type RoutineTrigger =
+  | { type: "schedule"; cron: string }
+  | { type: "once"; at: number }
+  | { type: "event"; event: AppEvent };
+
+export type RoutineOrigin = "user" | "agent";
+
+export interface RoutineRun {
+  startedAt: number;
+  /** Vacío mientras corre. */
+  finishedAt?: number | null;
+  ok: boolean;
+  error?: string | null;
+}
+
+export interface Routine {
+  id: string;
+  name: string;
+  task: string;
+  trigger: RoutineTrigger;
+  enabled: boolean;
+  createdBy: RoutineOrigin;
+  createdAt: number;
+  /** Próxima ejecución (segundos Unix), si es por horario o una vez y está activa. */
+  nextRun?: number | null;
+  lastRun?: RoutineRun | null;
+}
+
+export interface RoutineInput {
+  name: string;
+  task: string;
+  trigger: RoutineTrigger;
+  enabled: boolean;
+}
+
+/** Marca en el chat de un mensaje que disparó una rutina. */
+export interface RoutineRef {
+  id: string;
+  name: string;
+  /** Qué la disparó, legible. */
+  cause: string;
+}
+
+export interface RoutinePreview {
+  description: string;
+  /** Próximas ejecuciones (segundos Unix; hasta 3). Vacío para eventos. */
+  next: number[];
+}
+
+export interface AppOpened {
+  firstOfDay: boolean;
+  routines: number;
 }

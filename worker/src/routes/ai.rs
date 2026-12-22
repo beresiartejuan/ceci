@@ -1,4 +1,4 @@
-//! Ajustes de IA: proveedores, modelos, agente, comandos y aprobaciones.
+//! Ajustes de IA: proveedores, modelos, agente y comandos.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -7,7 +7,7 @@ use axum::{Json, Router};
 use ceci_protocol::*;
 
 use crate::state::{ApiResult, AppError, AppState, ai_settings_of, provider_of, update_config};
-use crate::{agent, ai, config, exec};
+use crate::{agent, ai, cmd, config, exec, sandbox};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -20,7 +20,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/ai/agent", put(ai_set_agent))
         .route("/api/ai/tools", put(ai_set_tools))
         .route("/api/ai/tools/evaluate", post(ai_evaluate_command))
-        .route("/api/ai/approvals/{id}", post(ai_answer_approval))
+        .route("/api/ai/sandbox", get(ai_sandbox_status).put(ai_set_sandbox))
 }
 
 async fn ai_settings(State(st): State<AppState>) -> ApiResult<AiSettings> {
@@ -140,10 +140,46 @@ async fn ai_set_tools(State(st): State<AppState>, Json(t): Json<ToolSettings>) -
         cfg.ai.tools = ToolSettings {
             decision_model: t.decision_model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()),
             default_cwd: t.default_cwd.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()),
+            // El aislamiento se guarda aparte (`PUT /api/ai/sandbox`).
+            sandbox: cfg.ai.tools.sandbox.clone(),
             ..t
         };
         Ok(())
     })
+}
+
+async fn ai_set_sandbox(State(st): State<AppState>, Json(s): Json<SandboxSettings>) -> ApiResult<AiSettings> {
+    let s = sandbox::validate(s).map_err(|e| AppError::bad(format!("{e:#}")))?;
+    update_config(&st, |cfg| {
+        cfg.ai.tools.sandbox = s;
+        Ok(())
+    })
+}
+
+/// Qué hay instalado y una prueba real con la config actual.
+async fn ai_sandbox_status(State(st): State<AppState>) -> ApiResult<SandboxStatus> {
+    let settings = st.config.read().unwrap().ai.tools.sandbox.clone();
+    let bwrap = match sandbox::bwrap_path() {
+        Some(p) => {
+            let p = p.to_string_lossy().into_owned();
+            let out = cmd::run(&p, &["--version"], None).await.ok();
+            Some(out.map(|o| o.stdout.trim().trim_start_matches("bubblewrap ").to_string()).unwrap_or_default())
+        }
+        None => None,
+    };
+    let home = dirs::home_dir().unwrap_or_else(|| "/".into());
+    let probe = "test \"$(cat /proc/self/cgroup)\" != '' && echo ok";
+    let r = exec::run(probe, &home, std::time::Duration::from_secs(15), std::future::pending(), &settings).await;
+    let test_error = (r.exit_code != Some(0) || r.output.trim() != "ok").then(|| {
+        Some(r.output.trim().to_string()).filter(|o| !o.is_empty()).unwrap_or_else(|| "la prueba falló".into())
+    });
+    Ok(Json(SandboxStatus {
+        bwrap,
+        systemd_run: sandbox::systemd_run_path().is_some(),
+        cpus: sandbox::cpus(),
+        memory_total_mb: sandbox::memory_total_mb(),
+        test_error,
+    }))
 }
 
 /// Prueba el juez con un comando, sin ejecutarlo.
@@ -160,24 +196,16 @@ async fn ai_evaluate_command(
     let cwd = exec::resolve_cwd(None, ai_cfg.tools.default_cwd.as_deref())
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let (verdict, rule, risk, error) =
-        agent::evaluate(&st.http, &ai_cfg.tools, provider, command, &cwd, req.request.as_deref()).await;
+    let ev = agent::evaluate(&st.http, &ai_cfg.tools, provider, command, &cwd, req.request.as_deref()).await;
     Ok(Json(CommandEvaluation {
-        auto_approve: verdict.auto_approve,
-        reason: verdict.reason,
-        rule: rule.map(str::to_string),
-        risk,
-        error,
+        approved: ev.verdict.approved,
+        by: ev.verdict.by,
+        reason: ev.verdict.reason,
+        rule: ev.rule,
+        flags: ev.flags,
+        risk: ev.risk,
+        error: ev.error,
     }))
-}
-
-async fn ai_answer_approval(
-    State(st): State<AppState>,
-    Path(id): Path<String>,
-    Json(a): Json<ApprovalAnswer>,
-) -> Result<StatusCode, AppError> {
-    agent::answer(&st.approvals, &id, a.approve).map_err(|e| AppError(StatusCode::NOT_FOUND, format!("{e:#}")))?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn ai_models(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult<Vec<String>> {

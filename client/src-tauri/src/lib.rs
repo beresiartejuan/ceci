@@ -220,13 +220,18 @@ async fn ai_set_tools(state: State<'_, AppState>, tools: ToolSettings) -> CmdRes
 }
 
 #[tauri::command]
-async fn ai_evaluate_command(state: State<'_, AppState>, request: EvaluateCommand) -> CmdResult<CommandEvaluation> {
-    state.post("/ai/tools/evaluate", &request).await
+async fn ai_sandbox_status(state: State<'_, AppState>) -> CmdResult<SandboxStatus> {
+    state.get("/ai/sandbox").await
 }
 
 #[tauri::command]
-async fn ai_answer_approval(state: State<'_, AppState>, id: String, approve: bool) -> CmdResult<()> {
-    state.post(&format!("/ai/approvals/{id}"), &ApprovalAnswer { approve }).await
+async fn ai_set_sandbox(state: State<'_, AppState>, sandbox: SandboxSettings) -> CmdResult<AiSettings> {
+    state.send(state.http.put(state.url("/ai/sandbox")?).json(&sandbox)).await
+}
+
+#[tauri::command]
+async fn ai_evaluate_command(state: State<'_, AppState>, request: EvaluateCommand) -> CmdResult<CommandEvaluation> {
+    state.post("/ai/tools/evaluate", &request).await
 }
 
 #[tauri::command]
@@ -274,7 +279,9 @@ async fn reindex_memory(state: State<'_, AppState>) -> CmdResult<ReindexResult> 
 #[tauri::command]
 async fn worker_poweroff(state: State<'_, AppState>, password: String) -> CmdResult<()> {
     let req = PowerOff { password };
-    let res = state.send::<()>(state.http.post(state.url("/system/poweroff")?).json(&req)).await;
+    // Antes de apagar corren las rutinas "al apagar" (hasta ~3 minutos).
+    let http = state.http.post(state.url("/system/poweroff")?).json(&req).timeout(Duration::from_secs(300));
+    let res = state.send::<()>(http).await;
     drop(zeroize::Zeroizing::new(req.password));
     res
 }
@@ -369,6 +376,44 @@ fn chat_cancel(state: State<'_, AppState>, request_id: String) {
     if let Some(handle) = state.chat_streams.lock().unwrap().remove(&request_id) {
         handle.abort();
     }
+}
+
+// ---------------------------------------------------------------- rutinas
+
+#[tauri::command]
+async fn list_routines(state: State<'_, AppState>) -> CmdResult<Vec<Routine>> {
+    state.get("/routines").await
+}
+
+#[tauri::command]
+async fn create_routine(state: State<'_, AppState>, input: RoutineInput) -> CmdResult<Routine> {
+    state.post("/routines", &input).await
+}
+
+#[tauri::command]
+async fn update_routine(state: State<'_, AppState>, id: String, input: RoutineInput) -> CmdResult<Routine> {
+    state.send(state.http.put(state.url(&format!("/routines/{id}"))?).json(&input)).await
+}
+
+#[tauri::command]
+async fn delete_routine(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.send(state.http.delete(state.url(&format!("/routines/{id}"))?)).await
+}
+
+#[tauri::command]
+async fn run_routine(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.post(&format!("/routines/{id}/run"), &serde_json::json!({})).await
+}
+
+#[tauri::command]
+async fn preview_routine(state: State<'_, AppState>, trigger: RoutineTrigger) -> CmdResult<RoutinePreview> {
+    state.post("/routines/preview", &trigger).await
+}
+
+/// Avisa al worker que se abrió la app (dispara las rutinas de ese evento).
+#[tauri::command]
+async fn app_opened(state: State<'_, AppState>) -> CmdResult<AppOpened> {
+    state.post("/app/opened", &serde_json::json!({})).await
 }
 
 #[tauri::command]
@@ -516,7 +561,15 @@ pub fn run() {
             ai_set_tools,
             ai_decision_models,
             ai_evaluate_command,
-            ai_answer_approval,
+            ai_sandbox_status,
+            ai_set_sandbox,
+            list_routines,
+            create_routine,
+            update_routine,
+            delete_routine,
+            run_routine,
+            preview_routine,
+            app_opened,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la aplicación");

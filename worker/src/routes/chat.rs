@@ -1,8 +1,6 @@
 //! Chat del agente principal: historial, contexto, compactación y mensajes.
 
 use std::convert::Infallible;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -19,6 +17,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use super::memory::memory_ctx;
 use crate::state::{ApiResult, AppError, AppState, provider_of};
+use crate::turn::{self, ChatBusy};
 use crate::{agent, chats, config, context};
 
 pub fn router() -> Router<AppState> {
@@ -85,26 +84,6 @@ async fn clear_chat(State(st): State<AppState>) -> Result<StatusCode, AppError> 
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Marca el chat como ocupado (respondiendo, compactando o borrando) y lo
-/// libera al soltarse, aunque la tarea termine por error o se cancele.
-struct ChatBusy(Arc<AtomicBool>);
-
-impl ChatBusy {
-    fn acquire(st: &AppState) -> Result<Self, AppError> {
-        Self::try_flag(&st.chat_busy).ok_or_else(|| AppError(StatusCode::CONFLICT, "hay una respuesta en curso".into()))
-    }
-
-    fn try_flag(flag: &Arc<AtomicBool>) -> Option<Self> {
-        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Self(flag.clone()))
-    }
-}
-
-impl Drop for ChatBusy {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 async fn send_message(
     State(st): State<AppState>,
     Json(req): Json<SendMessage>,
@@ -128,27 +107,8 @@ async fn send_message(
     conv.updated_at = now;
     chats::save(&conv)?;
 
-    let ai_cfg = st.config.read().unwrap().ai.clone();
-    let tools = Some(ai_cfg.tools.clone()).filter(|t| req.allow_tools && t.enabled);
-    let memory = memory_ctx(&st, &ai_cfg);
-    let system_prompt = agent::system_prompt(&ai_cfg.agent, tools.as_ref(), memory.is_some());
-    let decision_provider = ai_cfg.tools.decision_provider_id.as_deref().and_then(|id| ai_cfg.provider(id)).cloned();
-    let user_request = conv.messages.last().map(|m| m.content.clone()).unwrap_or_default();
+    let turn = turn::build(&st, conv, provider, model, req.temperature, req.allow_tools);
     let (tx, rx) = mpsc::channel::<ChatStreamEvent>(256);
-    let turn = agent::Turn {
-        http: st.http.clone(),
-        provider,
-        model,
-        temperature: req.temperature,
-        system_prompt,
-        conv,
-        agent: ai_cfg.agent.clone(),
-        tools,
-        decision_provider,
-        user_request,
-        approvals: st.approvals.clone(),
-        memory,
-    };
     tokio::spawn(async move {
         let _busy = busy;
         agent::run(turn, tx).await;
@@ -156,18 +116,4 @@ async fn send_message(
 
     let stream = ReceiverStream::new(rx).filter_map(|ev| Some(Ok(Event::default().json_data(ev).ok()?)));
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chat_busy_is_exclusive_and_released_on_drop() {
-        let flag = Arc::new(AtomicBool::new(false));
-        let first = ChatBusy::try_flag(&flag).expect("libre");
-        assert!(ChatBusy::try_flag(&flag).is_none(), "no puede haber dos a la vez");
-        drop(first);
-        assert!(ChatBusy::try_flag(&flag).is_some(), "se libera al soltarse");
-    }
 }

@@ -59,7 +59,7 @@
     <Icon name="folder" size={36} />
     <h3>Configurá la carpeta de repos</h3>
     <p>Indicá en qué carpeta del worker viven tus repos con la estructura <span class="mono">carpeta/usuario/repo</span>.</p>
-    <button class="btn primary" onclick={() => (app.view = "settings")}>Ir a ajustes</button>
+    <button class="btn primary" onclick={() => app.openSettings("repos")}>Ir a ajustes</button>
   </div>
 {:else if app.reposError}
   <div class="empty card">

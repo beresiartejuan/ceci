@@ -11,7 +11,7 @@ use ceci_protocol::{AiSettings, ApiError, WorkerEvent};
 use tokio::sync::broadcast;
 
 use crate::jobs::Jobs;
-use crate::{agent, config, memory};
+use crate::{config, memory, routines};
 
 /// Estado compartido por todos los handlers (barato de clonar).
 #[derive(Clone)]
@@ -22,10 +22,10 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// El chat principal está respondiendo o compactando.
     pub chat_busy: Arc<AtomicBool>,
-    /// Comandos esperando que el usuario los apruebe.
-    pub approvals: agent::Approvals,
     /// Memoria semántica del agente.
     pub memory: memory::Store,
+    /// Rutinas del agente (por horario o por evento).
+    pub routines: routines::Routines,
     /// Evita dos intentos de apagado a la vez.
     pub powering_off: Arc<tokio::sync::Mutex<()>>,
 }

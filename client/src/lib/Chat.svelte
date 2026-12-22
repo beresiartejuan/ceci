@@ -80,7 +80,10 @@
 
   let models = $derived(chat.models[chat.providerId] ?? []);
   let noProviders = $derived(chat.settings !== null && chat.settings.providers.length === 0);
-  let canSend = $derived(!!draft.trim() && !chat.streaming && !!chat.providerId && !!chat.model.trim());
+  let canSend = $derived(
+    !!draft.trim() && !chat.streaming && !chat.routine && !!chat.providerId && !!chat.model.trim(),
+  );
+  let busy = $derived(!!chat.streaming || !!chat.routine);
   let live = $derived(chat.streaming);
   let ctx = $derived(chat.context);
   let ctxPct = $derived(ctx ? Math.min(100, (ctx.tokens / ctx.limit) * 100) : 0);
@@ -152,11 +155,11 @@
           class="btn icon"
           title="Compactar ahora: resumir el historial viejo"
           onclick={compactNow}
-          disabled={!!chat.streaming || chat.compacting || !chat.current?.messages.length}
+          disabled={busy || chat.compacting || !chat.current?.messages.length}
         >
           <Icon name={chat.compacting ? "loader" : "compact"} size={14} class={chat.compacting ? "spin" : ""} />
         </button>
-        <button class="btn icon" title="Nombre y perfil del agente" onclick={() => (app.view = "settings")}>
+        <button class="btn icon" title="Nombre y perfil del agente" onclick={() => app.openSettings("agent")}>
           <Icon name="sliders" size={14} />
         </button>
         {#if confirmClear}
@@ -169,7 +172,7 @@
             class="btn icon"
             title="Borrar el historial"
             onclick={() => (confirmClear = true)}
-            disabled={!!chat.streaming || !chat.current?.messages.length}
+            disabled={busy || !chat.current?.messages.length}
           >
             <Icon name="trash" size={14} />
           </button>
@@ -186,14 +189,15 @@
             Cualquier API compatible con OpenAI: OpenRouter, Groq, Gemini, Ollama, OpenAI, DeepSeek… La clave queda
             guardada en el worker.
           </p>
-          <button class="btn primary" onclick={() => (app.view = "settings")}>Ir a ajustes</button>
+          <button class="btn primary" onclick={() => app.openSettings("providers")}>Ir a ajustes</button>
         </div>
       {:else if !chat.current?.messages.length && !live}
         <div class="empty">
           <Icon name="sparkles" size={36} />
           <h3>Hola, soy {chat.agentName}</h3>
           <p>
-            Este chat se guarda en el worker y sigue donde lo dejaste. Mi nombre y mi perfil se cambian en Ajustes → Agente principal.
+            Este chat se guarda en el worker y sigue donde lo dejaste. Mi nombre y mi perfil se cambian en
+            <button class="link" onclick={() => app.openSettings("agent")}>Ajustes → Agente principal</button>.
           </p>
         </div>
       {:else}
@@ -207,6 +211,15 @@
               </summary>
               <div class="compaction-body"><Markdown source={m.content} /></div>
             </details>
+          {:else if m.role === "user" && m.routine}
+            <div class="msg routine">
+              <div class="routine-head">
+                <Icon name="clock" size={13} />
+                <span>Rutina «{m.routine.name}»</span>
+                {#if m.routine.cause}<span class="faint">· {m.routine.cause}</span>{/if}
+              </div>
+              <div class="routine-task">{m.content}</div>
+            </div>
           {:else if m.role === "user"}
             <div class="msg user"><div class="bubble">{m.content}</div></div>
           {:else if m.role === "assistant"}
@@ -261,12 +274,13 @@
               <div class="typing"><span></span><span></span><span></span></div>
             {/if}
             {#each live.calls as call (call.id)}
-              <ToolCallCard
-                {call}
-                awaiting={!!live.approvals[call.id]}
-                onanswer={(approve) => chat.answerApproval(call.id, approve)}
-              />
+              <ToolCallCard {call} />
             {/each}
+          </div>
+        {/if}
+        {#if chat.routine && !live}
+          <div class="msg compacting faint">
+            <Icon name="loader" size={13} class="spin" /> {chat.agentName} está trabajando en la rutina «{chat.routine.name}»…
           </div>
         {/if}
       {/if}
@@ -280,6 +294,12 @@
       </div>
     {/if}
 
+    {#if chat.routine}
+      <div class="routine-notice faint">
+        <Icon name="clock" size={13} /> Corriendo la rutina «{chat.routine.name}»… Vas a poder escribir cuando termine.
+      </div>
+    {/if}
+
     <form class="composer card" onsubmit={(e) => { e.preventDefault(); submit(); }}>
       <textarea
         bind:this={input}
@@ -288,7 +308,7 @@
         onkeydown={onKeydown}
         rows="1"
         placeholder={noProviders ? "Configurá un proveedor primero" : "Escribí un mensaje… (Shift+Enter para nueva línea)"}
-        disabled={noProviders || !app.connected}
+        disabled={noProviders || !app.connected || !!chat.routine}
       ></textarea>
       {#if chat.streaming}
         <button type="button" class="btn icon stop" title="Detener" onclick={() => chat.cancel()}>
@@ -304,6 +324,17 @@
 </div>
 
 <style>
+  .link {
+    all: unset;
+    color: var(--accent);
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .link:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
   .chat {
     display: flex;
     flex: 1;
@@ -434,6 +465,44 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    font-size: 12.5px;
+  }
+  .routine {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    font-size: 12.5px;
+  }
+  .routine-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    color: var(--text-dim);
+  }
+  .routine-head :global(svg) {
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+  .routine-head::before,
+  .routine-head::after {
+    content: "";
+    flex: 1;
+    border-top: 1px dashed var(--border-strong);
+  }
+  .routine-task {
+    max-width: 640px;
+    color: var(--text-faint);
+    text-align: center;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .routine-notice {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 4px 6px;
     font-size: 12.5px;
   }
   .messages {

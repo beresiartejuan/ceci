@@ -2,7 +2,8 @@
 //!
 //! - `routes`: handlers HTTP agrupados por área.
 //! - `state`: estado compartido y errores de la API.
-//! - `agent`, `ai`, `context`, `memory`, `decisions`, `exec`: el agente de IA.
+//! - `agent`, `turn`, `ai`, `context`, `memory`, `screen`, `decisions`, `exec`, `sandbox`: el agente de IA.
+//! - `routines`: tareas del agente por horario o por evento.
 //! - `repos`, `gh`, `jobs`, `files`, `power`, `cmd`: operaciones sobre la máquina.
 
 mod agent;
@@ -20,7 +21,11 @@ mod memory;
 mod power;
 mod repos;
 mod routes;
+mod routines;
+mod sandbox;
+mod screen;
 mod state;
+mod turn;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -72,17 +77,19 @@ async fn main() -> anyhow::Result<()> {
 
     let (events, _) = broadcast::channel(256);
     let cfg = config::load()?;
+    let routines = routines::Routines::load(events.clone())?;
     tracing::info!("config: {}", config::config_path().display());
     let state = AppState {
         config: Arc::new(RwLock::new(cfg.clone())),
         jobs: Jobs::new(events.clone()),
+        routines,
         events,
         http: ai::http_client(),
         chat_busy: Default::default(),
-        approvals: Default::default(),
         memory: Default::default(),
         powering_off: Default::default(),
     };
+    routines::spawn_scheduler(state.clone());
     let app = routes::router(state);
 
     // Tailscale puede tardar en levantar al arrancar la máquina: reintentamos.

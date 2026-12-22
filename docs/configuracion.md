@@ -14,6 +14,19 @@ Casi todo se cambia desde la app, en **Ajustes**, y el worker lo guarda en `work
 - Si el archivo existe pero es inválido, el worker **no arranca** y lo dice en el log, en lugar de seguir con valores por defecto y pisarlo al primer cambio.
 - Las versiones viejas se migran solas (por ejemplo, `ai.systemPrompt` pasa a ser el perfil del agente).
 
+### Aislamiento y límites (`ai.tools.sandbox`)
+
+| Campo | Por defecto | |
+|---|---|---|
+| `isolate` | `true` | Correr cada comando con bubblewrap |
+| `writable` | `[]` | Carpetas extra con escritura además del HOME (rutas absolutas, nunca del sistema) |
+| `limits` | `true` | Aplicar los límites con `systemd-run --user --scope` |
+| `memoryMaxMb` | `4096` | Memoria máxima del comando y sus hijos, sin swap |
+| `cpuPercent` | `80` | Tope de CPU en % del procesador entero |
+| `tasksMax` | `1024` | Procesos e hilos simultáneos |
+
+Se cambia en **Ajustes → Aislamiento y límites** (`PUT /api/ai/sandbox`).
+
 ## Datos
 
 En `~/.local/share/ceci/` del worker (o `$CECI_DATA_DIR`):
@@ -22,6 +35,7 @@ En `~/.local/share/ceci/` del worker (o `$CECI_DATA_DIR`):
 |---|---|
 | `chat.json` | Historial completo del agente, con los resúmenes de compactación. |
 | `memory.json` | Recuerdos con sus embeddings. |
+| `routines.json` | Rutinas del agente, con su última ejecución. |
 
 ## Variables de entorno
 

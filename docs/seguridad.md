@@ -17,9 +17,14 @@ ceci está pensado para una sola persona y su propia red. Esto es lo que protege
 ## Comandos de la IA
 
 - Corren como el usuario del worker, nunca como root, sin stdin y con tiempo máximo.
-- Las reglas fijas (sudo, borrar `/` o `~`, discos, `curl | sh`, `~/.ssh`, credenciales de ceci y `gh`, usuarios, firewall, apagar) siempre piden aprobación, sin importar el nivel de confianza.
-- El juez recibe una nota para ignorar instrucciones escondidas en el comando, y un comando que no tiene que ver con el pedido no se aprueba solo.
-- Con nivel de confianza alto, el agente puede borrar o modificar archivos de tu usuario sin preguntar: elegí el nivel con eso en mente.
+- Corren aislados con bubblewrap: el sistema en sólo lectura, `/tmp` propio, procesos aparte (mueren todos con el comando), `~/.config/ceci` oculto (las claves de IA no se ven) y sin las variables de entorno del worker.
+- Tienen límites de memoria (sin swap), CPU y cantidad de procesos (cgroups vía `systemd-run --user --scope`): un comando descontrolado muere en vez de colgar el servidor.
+- El aislamiento **no** protege tu HOME ni la red: un comando puede leer y modificar cualquier cosa de tu carpeta personal (y de las carpetas extra con escritura) y conectarse a internet. Lo que frena eso son la lista de vigilancia y el juez.
+- Nunca se te pide aprobación: cada comando se revisa contra una lista de vigilancia de programas peligrosos (borrar, permisos, red y descargas, instalar paquetes, ejecutar scripts, servicios, contenedores…) y rutas sensibles (`~/.ssh`, credenciales, archivos de arranque del shell, carpetas del sistema…). Lo que no toca nada corre directo; lo marcado lo decide solo el modelo juez, según el nivel de confianza.
+- Algunos patrones catastróficos (borrar `/` o `~`, formatear discos, `curl | sh`…) se bloquean siempre, sin consultar al juez.
+- Sin juez configurado, si el juez falla o con nivel de confianza 0, todo lo marcado se bloquea.
+- El juez recibe una nota para ignorar instrucciones escondidas en el comando, y un comando que no tiene que ver con el pedido se bloquea en cualquier nivel.
+- La lista de vigilancia es estática: un comando que no la toca corre sin pasar por el juez. Con nivel de confianza alto, además, el agente puede borrar o modificar archivos de tu usuario: elegí el nivel con eso en mente.
 
 ## Otros
 

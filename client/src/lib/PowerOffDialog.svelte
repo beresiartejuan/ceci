@@ -12,6 +12,9 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
   let input = $state<HTMLInputElement | null>(null);
+  let powerOffRoutines = $derived(
+    app.routines.filter((r) => r.enabled && r.trigger.type === "event" && r.trigger.event === "powerOff").length,
+  );
 
   $effect(() => {
     input?.focus();
@@ -55,6 +58,15 @@
       Se ejecuta <span class="mono">sudo poweroff</span> en el worker. Para volver a prenderlo vas a tener que hacerlo a
       mano.
     </p>
+    <p class="faint small">
+      <Icon name="clock" size={12} />
+      {#if powerOffRoutines}
+        Antes de apagarse corre{powerOffRoutines === 1 ? "" : "n"} {powerOffRoutines === 1 ? "tu rutina" : `tus ${powerOffRoutines} rutinas`}
+        «al apagar el servidor» (hasta ~3 minutos); el resultado queda en el chat.
+      {:else}
+        Si tenés rutinas «al apagar el servidor», corren primero (hasta ~3 minutos) y después se apaga.
+      {/if}
+    </p>
     <form onsubmit={(e) => { e.preventDefault(); submit(); }}>
       <label>
         <span>Contraseña de sudo del worker</span>
@@ -72,6 +84,9 @@
         <Icon name="lock" size={12} /> No se guarda en ningún lado: viaja por Tailscale en este pedido, se le pasa a sudo
         por stdin y se borra.
       </p>
+      {#if busy && powerOffRoutines}
+        <p class="faint small"><Icon name="loader" size={12} class="spin" /> Esperando que terminen las rutinas de apagado…</p>
+      {/if}
       {#if error}<p class="err small"><Icon name="alert" size={13} /> {error}</p>{/if}
       <div class="dialog-actions">
         <button type="button" class="btn" onclick={close} disabled={busy}>Cancelar</button>

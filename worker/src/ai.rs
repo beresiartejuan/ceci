@@ -180,7 +180,7 @@ pub fn run_command_tool() -> Value {
             "name": "run_command",
             "description": "Run a shell command with `bash -c` on the worker machine (Debian Linux, regular user, \
                             no sudo, no interactive input) and get its exit code and combined stdout/stderr \
-                            (truncated to ~16 KB). The user may need to approve it first and can deny it.",
+                            (truncated to ~16 KB). Risky commands are reviewed by a safety judge that may block them.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -192,6 +192,62 @@ pub fn run_command_tool() -> Value {
             }
         }
     }])
+}
+
+/// Herramientas para manejar rutinas (formato OpenAI).
+pub fn routine_tools() -> Value {
+    let trigger_props = json!({
+        "cron": { "type": "string", "description": "Recurring schedule: 5-field cron (minute hour day-of-month month day-of-week) in the server's local time. E.g. \"0 9 * * 1-5\" = weekdays at 09:00." },
+        "at": { "type": "string", "description": "Run once at this local date and time, format \"YYYY-MM-DD HH:MM\"." },
+        "event": { "type": "string", "enum": ["workerStarted", "appOpened", "firstOpenOfDay", "powerOff"], "description": "Run when this event happens: workerStarted = the server boots; appOpened = the desktop app opens; firstOpenOfDay = the app opens for the first time that day; powerOff = right before the server is powered off from the app." }
+    });
+    let mut create_props = json!({
+        "name": { "type": "string", "description": "Short name for the routine." },
+        "task": { "type": "string", "description": "Self-contained instruction for your future self: what to do and what to report. You will receive it as a message when the routine fires." }
+    });
+    let mut update_props = json!({
+        "id": { "type": "string", "description": "The routine id (from list_routines)." },
+        "name": { "type": "string" },
+        "task": { "type": "string" },
+        "enabled": { "type": "boolean", "description": "false pauses the routine, true resumes it." }
+    });
+    for props in [&mut create_props, &mut update_props] {
+        props.as_object_mut().unwrap().extend(trigger_props.as_object().unwrap().clone());
+    }
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "create_routine",
+                "description": "Schedule a task that you will do on your own later: recurring (cron), once at a date/time (at), or on a ceci event (event). Give exactly one of cron, at or event. It runs unattended in this chat.",
+                "parameters": { "type": "object", "properties": create_props, "required": ["name", "task"] }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_routines",
+                "description": "List the scheduled routines with their id, trigger, state, next and last run.",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "update_routine",
+                "description": "Change a routine: pause/resume it (enabled), rename it, change its task or its trigger (one of cron, at or event). Only the given fields change.",
+                "parameters": { "type": "object", "properties": update_props, "required": ["id"] }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "delete_routine",
+                "description": "Delete a routine by id.",
+                "parameters": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] }
+            }
+        }
+    ])
 }
 
 /// Herramientas de la memoria semántica (formato OpenAI).
@@ -251,6 +307,11 @@ pub fn tool_result_text(call: &ToolCallRecord) -> String {
     }
     match &call.decision {
         Some(d) if !d.approved => match d.by {
+            DecisionBy::Judge | DecisionBy::Blocked => format!(
+                "The command was blocked by the safety checks and was not run: {}. Do not retry it or a disguised \
+                 variant; use a safer alternative or explain to the user what would be needed.",
+                d.reason
+            ),
             DecisionBy::User => {
                 "The user denied running this command. Do not retry the same command; ask or try another approach."
                     .into()
@@ -284,6 +345,15 @@ pub fn build_messages(system_prompt: Option<&str>, history: &[ChatMessage]) -> V
             ChatRole::User => "user",
             ChatRole::Assistant => "assistant",
         };
+        if let Some(r) = &m.routine {
+            let content = format!(
+                "[Rutina automática «{}» ({}). No la escribió el usuario ahora: hacé la tarea sin esperar \
+                 respuesta y dejá un resumen claro de lo que encontraste o hiciste.]\n\n{}",
+                r.name, r.cause, m.content
+            );
+            out.push(json!({ "role": role, "content": content }));
+            continue;
+        }
         out.push(json!({ "role": role, "content": m.content }));
     }
     out

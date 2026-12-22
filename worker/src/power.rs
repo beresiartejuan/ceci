@@ -1,6 +1,8 @@
 //! Apagado remoto con `sudo poweroff`. La contraseña llega en el pedido, se
 //! le pasa a sudo por stdin y se borra de la memoria: no se guarda, no va a
-//! los logs ni a la línea de comandos.
+//! los logs ni a la línea de comandos. Si hay rutinas de apagado, se verifica
+//! la contraseña primero y se la mantiene en memoria (y se borra) sólo
+//! mientras corren.
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -28,14 +30,23 @@ impl From<std::io::Error> for PowerError {
     }
 }
 
+/// Verifica la contraseña sin apagar (`sudo … true`).
+pub async fn check(password: &Zeroizing<String>) -> Result<(), PowerError> {
+    sudo(password, "true").await
+}
+
 pub async fn poweroff(password: Zeroizing<String>) -> Result<(), PowerError> {
+    sudo(&password, "poweroff").await
+}
+
+async fn sudo(password: &Zeroizing<String>, program: &str) -> Result<(), PowerError> {
     if password.is_empty() || password.contains(['\n', '\r']) {
         return Err(PowerError::WrongPassword);
     }
     // -S: contraseña por stdin. -k: ignora y no deja credenciales cacheadas.
     // -p '': sin prompt en stderr. Mensajes en inglés para interpretarlos.
     let mut child = Command::new("sudo")
-        .args(["-S", "-k", "-p", "", "--", "poweroff"])
+        .args(["-S", "-k", "-p", "", "--", program])
         .env("LC_ALL", "C")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -49,7 +60,6 @@ pub async fn poweroff(password: Zeroizing<String>) -> Result<(), PowerError> {
         stdin.write_all(line.as_bytes()).await?;
         // Al soltar stdin, sudo ve EOF y no espera más intentos.
     }
-    drop(password);
     let out = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
         .await
         .map_err(|_| anyhow::anyhow!("sudo no respondió a tiempo"))??;
@@ -68,7 +78,7 @@ pub async fn poweroff(password: Zeroizing<String>) -> Result<(), PowerError> {
     }
     let msg = err.trim();
     if msg.is_empty() {
-        return Err(PowerError::Other(anyhow::anyhow!("sudo poweroff terminó con {}", out.status)));
+        return Err(PowerError::Other(anyhow::anyhow!("sudo {program} terminó con {}", out.status)));
     }
-    Err(PowerError::Other(anyhow::anyhow!("sudo poweroff falló: {msg}")))
+    Err(PowerError::Other(anyhow::anyhow!("sudo {program} falló: {msg}")))
 }

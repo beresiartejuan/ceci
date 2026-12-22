@@ -171,17 +171,23 @@
       <button class="btn" onclick={() => (form = saved ? { ...saved } : form)} disabled={!dirty || saving}>Descartar</button>
       <button class="btn primary" onclick={save} disabled={!dirty || saving}>Guardar</button>
     </div>
+  {/if}
+</SettingsSection>
 
+{#if form}
+  <SettingsSection icon="file" title="Recuerdos ({items.length})">
+    {#snippet description()}
+      Lo que el agente sabe de vos y de tus máquinas. Podés buscar por significado, agregar a mano u olvidar.
+    {/snippet}
     <div class="browser">
-      <div class="browser-head">
-        <h3>Recuerdos <span class="faint">({items.length})</span></h3>
-        {#if stale}
+      {#if stale}
+        <div class="browser-head">
           <button class="btn sm" onclick={reindex} disabled={reindexing || !ready}>
             <Icon name="refresh" size={13} class={reindexing ? "spin" : ""} />
             Reindexar {stale} con {saved?.model}
           </button>
-        {/if}
-      </div>
+        </div>
+      {/if}
 
       <form class="row" onsubmit={(e) => { e.preventDefault(); search(); }}>
         <input class="input grow" bind:value={query} placeholder="Buscar por significado… (por ejemplo: ¿qué editor uso?)" disabled={!ready} />
@@ -226,14 +232,10 @@
         {/each}
       {/if}
     </div>
-  {/if}
-</SettingsSection>
+  </SettingsSection>
+{/if}
 
 <style>
-  h3 {
-    margin: 0;
-    font-size: 14px;
-  }
   .small {
     font-size: 12px;
     line-height: 1.5;
@@ -248,7 +250,7 @@
   }
   .grid {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
     gap: 12px;
   }
   .grid label:not(.switch) {
@@ -269,21 +271,21 @@
     margin-top: 14px;
   }
   .browser {
-    margin-top: 18px;
-    padding-top: 16px;
-    border-top: 1px solid var(--border);
     display: flex;
     flex-direction: column;
     gap: 8px;
   }
   .browser-head {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
+    justify-content: flex-end;
   }
   .row {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
+  }
+  .row .grow {
+    flex-basis: 220px;
   }
   .grow {
     flex: 1;

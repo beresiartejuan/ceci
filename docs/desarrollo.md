@@ -3,7 +3,7 @@
 ## Requisitos
 
 - Cliente: Rust estable, [pnpm](https://pnpm.io) y las [dependencias de Tauri para Linux](https://v2.tauri.app/start/prerequisites/#linux).
-- Worker: `git`, `gh` y `tailscale`; para la memoria, Ollama con un modelo de embeddings. No hace falta Rust: el binario se compila en el cliente (el glibc del worker tiene que ser igual o más nuevo que el local).
+- Worker: `git`, `gh`, `tailscale` y `bubblewrap` (para aislar los comandos de la IA; los límites usan `systemd-run --user`, que Debian ya trae); para la memoria, Ollama con un modelo de embeddings. No hace falta Rust: el binario se compila en el cliente (el glibc del worker tiene que ser igual o más nuevo que el local).
 - Ambas máquinas en la misma tailnet y acceso SSH del cliente al worker.
 
 ## Chequeos

@@ -7,6 +7,7 @@
   import SettingsView from "$lib/SettingsView.svelte";
   import FileSearch from "$lib/FileSearch.svelte";
   import Chat from "$lib/Chat.svelte";
+  import Routines from "$lib/Routines.svelte";
   import Toasts from "$lib/Toasts.svelte";
   import { chat } from "$lib/chat.svelte";
   import PowerOffDialog from "$lib/PowerOffDialog.svelte";
@@ -27,8 +28,15 @@
     { id: "github", label: "GitHub", icon: "github" },
     { id: "files", label: "Archivos", icon: "search" },
     { id: "chat", label: chat.agentName, icon: "sparkles" },
+    { id: "routines", label: "Rutinas", icon: "clock" },
     { id: "settings", label: "Ajustes", icon: "settings" },
   ]);
+
+  // En Ajustes, tocar «Ajustes» otra vez vuelve a la grilla de secciones.
+  function go(view: View) {
+    if (view === "settings" && app.view === "settings") app.settingsTab = null;
+    app.view = view;
+  }
 
   let host = $derived(app.settings?.workerUrl?.replace(/^https?:\/\//, "") ?? "sin configurar");
 </script>
@@ -42,10 +50,12 @@
 
     <nav>
       {#each nav as item}
-        <button class={{ active: app.view === item.id }} onclick={() => (app.view = item.id)}>
+        <button class={{ active: app.view === item.id }} onclick={() => go(item.id)}>
           <Icon name={item.icon} />
           {item.label}
           {#if item.id === "local" && app.repos.length}<span class="count">{app.repos.length}</span>{/if}
+          {#if item.id === "chat" && chat.routine}<Icon name="loader" size={12} class="spin nav-busy" />{/if}
+          {#if item.id === "routines" && app.routines.length}<span class="count">{app.routines.length}</span>{/if}
         </button>
       {/each}
     </nav>
@@ -87,7 +97,7 @@
       <div class="banner">
         <Icon name="alert" size={15} />
         Todavía no configuraste la dirección del worker.
-        <button class="btn sm" onclick={() => (app.view = "settings")}>Ir a ajustes</button>
+        <button class="btn sm" onclick={() => app.openSettings("worker")}>Ir a ajustes</button>
       </div>
     {:else if app.connected === false && app.view !== "settings"}
       <div class="banner">
@@ -104,6 +114,8 @@
       <FileSearch />
     {:else if app.view === "chat"}
       <Chat />
+    {:else if app.view === "routines"}
+      <Routines />
     {:else}
       <SettingsView />
     {/if}
@@ -167,6 +179,10 @@
   }
   nav button.active {
     background: var(--accent-soft);
+    color: var(--accent);
+  }
+  nav :global(.nav-busy) {
+    margin-left: auto;
     color: var(--accent);
   }
   .count {

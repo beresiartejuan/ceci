@@ -117,7 +117,7 @@
 
 </script>
 
-<SettingsSection icon="sparkles" title="Proveedores de IA">
+<SettingsSection icon="key" title="Proveedores de IA">
   {#snippet description()}
     Proveedores compatibles con la API de OpenAI. Se guardan en el <span class="mono">worker.json</span> del worker; las claves nunca vuelven a esta compu.
   {/snippet}
@@ -246,6 +246,7 @@
   }
   .provider {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
     padding: 10px 12px;
@@ -254,11 +255,12 @@
     border-top: 1px solid var(--border);
   }
   .info {
-    flex: 1;
+    flex: 1 1 180px;
     min-width: 0;
   }
   .info > div:first-child {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
   }
@@ -286,18 +288,16 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
-    margin-bottom: 16px;
   }
   .editor {
     padding: 16px;
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-sm);
     background: var(--bg-hover);
-    margin-bottom: 16px;
   }
   .grid {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
     gap: 12px;
   }
   .grid label {

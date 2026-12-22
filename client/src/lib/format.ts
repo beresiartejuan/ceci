@@ -35,3 +35,8 @@ export function formatDate(iso: string | null | undefined): string {
 export function errorMessage(e: unknown): string {
   return typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e);
 }
+
+/** Megabytes como gigabytes con hasta un decimal: 4096 → "4 GB", 1536 → "1,5 GB". */
+export function formatGb(mb: number): string {
+  return `${(mb / 1024).toLocaleString("es-AR", { maximumFractionDigits: 1 })} GB`;
+}

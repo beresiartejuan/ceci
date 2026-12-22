@@ -2,31 +2,31 @@
   import { app } from "./store.svelte";
   import { chat } from "./chat.svelte";
   import { api } from "./api";
-  import { errorMessage } from "./format";
+  import { errorMessage, formatGb } from "./format";
   import Icon from "./Icon.svelte";
   import SettingsSection from "./SettingsSection.svelte";
   import type { CommandEvaluation, ToolSettings } from "./types";
 
   const LEVELS = [
     {
-      name: "Preguntar siempre",
-      desc: "Cada comando necesita tu aprobación.",
+      name: "Bloquear",
+      desc: "Todo lo que marque la lista de vigilancia se bloquea, sin consultar al juez. Lo demás corre directo.",
     },
     {
       name: "Solo lectura",
-      desc: "Se aprueban solos los comandos que sólo leen: ls, cat, grep, git status, df…",
+      desc: "De lo marcado, el juez sólo deja pasar lo que únicamente lee: listar, mirar archivos, ver estados…",
     },
     {
       name: "Cambios menores",
-      desc: "Además, cambios chicos y reversibles en tus carpetas: crear archivos, git pull, instalar dependencias.",
+      desc: "El juez deja pasar también cambios chicos y reversibles: crear o editar archivos en tus carpetas, git pull, instalar dependencias.",
     },
     {
-      name: "Cambios significativos",
-      desc: "Además, borrar o sobrescribir archivos, git push, matar procesos, reiniciar servicios del usuario.",
+      name: "Cambios grandes",
+      desc: "El juez deja pasar también cambios significativos: borrar o sobrescribir archivos, git push, matar procesos, reiniciar servicios del usuario.",
     },
     {
-      name: "Confianza total",
-      desc: "Todo se aprueba solo, salvo las reglas fijas y lo que no tenga que ver con tu pedido.",
+      name: "Todo lo pedido",
+      desc: "El juez deja pasar cualquier cosa que tenga que ver con tu pedido, salvo las reglas absolutas.",
     },
   ];
   const RISK = ["solo lectura", "cambios menores", "cambios significativos", "peligroso"];
@@ -72,7 +72,12 @@
     if (saved && !form) form = { ...saved };
   });
 
-  let dirty = $derived(!!form && !!saved && JSON.stringify(form) !== JSON.stringify(saved));
+  // El aislamiento se guarda aparte (Ajustes → Aislamiento y límites): no cuenta acá.
+  const withoutSandbox = ({ sandbox: _, ...rest }: ToolSettings) => rest;
+  let dirty = $derived(
+    !!form && !!saved && JSON.stringify(withoutSandbox(form)) !== JSON.stringify(withoutSandbox(saved)),
+  );
+  let sandbox = $derived(saved?.sandbox);
   let providers = $derived(chat.settings?.providers ?? []);
 
   async function save() {
@@ -82,6 +87,7 @@
       () =>
         api.aiSetTools({
           ...form!,
+          sandbox: saved!.sandbox,
           decisionProviderId: form!.decisionProviderId || null,
           decisionModel: form!.decisionModel?.trim() || null,
           defaultCwd: form!.defaultCwd?.trim() || null,
@@ -95,6 +101,17 @@
       form = { ...s.tools };
     }
   }
+
+  let verdict = $derived.by((): { text: string; kind: string } => {
+    const e = evaluation;
+    if (!e) return { text: "", kind: "" };
+    if (e.by === "screen") return { text: "correría directo", kind: "accent" };
+    if (e.by === "judge") return e.approved
+      ? { text: "el juez lo aprobaría", kind: "accent" }
+      : { text: "el juez lo bloquearía", kind: "danger" };
+    if (e.by === "blocked") return { text: "bloqueado", kind: "danger" };
+    return e.approved ? { text: "correría", kind: "accent" } : { text: "no correría", kind: "danger" };
+  });
 
   async function evaluate() {
     testing = true;
@@ -111,7 +128,9 @@
 
 <SettingsSection icon="terminal" title="Comandos de la IA">
   {#snippet description()}
-    Permite que la IA ejecute comandos en el worker. Un modelo de decisión evalúa el riesgo de cada comando y, según tu nivel de confianza, lo aprueba solo o te pregunta.
+    Permite que la IA ejecute comandos en el worker. Cada comando se revisa contra una lista de vigilancia (programas
+    peligrosos y rutas sensibles): si no toca nada de la lista, corre directo; si la toca, un modelo juez decide solo si
+    corre o se bloquea, según tu nivel de confianza. Nunca te pregunta.
   {/snippet}
 
   {#if !form}
@@ -136,9 +155,9 @@
         </div>
         <p class="dim small">{LEVELS[form.trustLevel].desc}</p>
         <p class="faint small rules">
-          <Icon name="shield" size={12} /> Siempre se pregunta, sin importar el nivel: sudo, borrar la raíz o el HOME, formatear
-          discos, <span class="mono">curl | sh</span>, tocar <span class="mono">~/.ssh</span> o las credenciales de ceci y gh,
-          apagar la máquina, firewall y usuarios. Ante cualquier duda del juez o si falla, también se pregunta.
+          <Icon name="shield" size={12} /> En todos los niveles, el juez bloquea lo que no tenga que ver con tu pedido, y
+          algunas cosas catastróficas se bloquean siempre, sin consultarlo (por ejemplo borrar la raíz o el HOME, formatear
+          discos o <span class="mono">curl | sh</span>). Si no hay juez configurado o falla, lo marcado se bloquea.
         </p>
       </div>
 
@@ -188,8 +207,8 @@
           nivel de riesgo y de si el comando tiene que ver con tu pedido. La lista sale de
           <span class="mono">/models?output_modalities=decisions</span> (por ejemplo <span class="mono">liquid/d1.3</span>,
           <span class="mono">liquid/d1.3-ultra</span>, <span class="mono">typesafe/jev-1.16</span>). Usá
-          <em>Probar el juez</em> para confirmar que el modelo elegido acepta preguntas de tipo <span class="mono">score</span>
-          y <span class="mono">noul</span>. Sin juez, sólo se aprueban solos los comandos de lectura obvios.
+          <em>Probar un comando</em> para confirmar que el modelo elegido acepta preguntas de tipo <span class="mono">score</span>
+          y <span class="mono">noul</span>. Sin juez, todo lo que marque la lista de vigilancia se bloquea.
         </p>
         <label>
           <span>Carpeta de trabajo por defecto</span>
@@ -206,9 +225,31 @@
       {#if dirty}<button class="btn" onclick={() => (form = saved ? { ...saved } : form)}>Descartar</button>{/if}
       <button class="btn primary" onclick={save} disabled={!dirty || saving}>Guardar</button>
     </div>
+  {/if}
+</SettingsSection>
 
+<button class="card sandbox-link" onclick={() => (app.settingsTab = "sandbox")}>
+  <Icon name="shield" size={16} />
+  <span class="grow">
+    <strong>Aislamiento y límites</strong>
+    <span class="faint small">
+      {#if sandbox}
+        {sandbox.isolate ? "Cada comando corre aislado con bubblewrap" : "Sin aislar"}
+        · {sandbox.limits ? `hasta ${formatGb(sandbox.memoryMaxMb)} y ${sandbox.cpuPercent} % de CPU` : "sin límites de recursos"}
+      {:else}
+        Dónde puede escribir cada comando y cuánta memoria y CPU puede usar
+      {/if}
+    </span>
+  </span>
+  <Icon name="chevron" size={16} />
+</button>
+
+{#if form}
+  <SettingsSection icon="search" title="Probar un comando">
+    {#snippet description()}
+      No ejecuta nada: muestra qué haría la IA con ese comando según la config guardada.
+    {/snippet}
     <div class="tester">
-      <h3>Probar el juez <span class="faint small">(no ejecuta nada; usa la config guardada)</span></h3>
       <form class="test-row" onsubmit={(e) => { e.preventDefault(); evaluate(); }}>
         <input class="input mono grow" bind:value={testCommand} placeholder="rm -rf ~/github/viejo" />
         <input class="input grow" bind:value={testRequest} placeholder="Pedido del usuario (opcional)" />
@@ -218,10 +259,15 @@
       </form>
       {#if evaluation}
         <div class="result">
-          <span class={["badge", evaluation.autoApprove ? "accent" : "warn"]}>
-            {evaluation.autoApprove ? "se aprobaría solo" : "te preguntaría"}
-          </span>
+          <span class={["badge", verdict.kind]}>{verdict.text}</span>
+          {#if evaluation.flags.length}
+            <div class="flags">
+              <span class="faint small">Marcado por:</span>
+              {#each evaluation.flags as f}<span class="badge warn flag">{f}</span>{/each}
+            </div>
+          {/if}
           <span class="dim">{evaluation.reason}</span>
+          {#if evaluation.rule}<p class="faint small">Regla absoluta: <span class="mono">{evaluation.rule}</span></p>{/if}
           {#if evaluation.risk}
             <div class="bars">
               {#each evaluation.risk.probabilities as p, i}
@@ -242,14 +288,10 @@
         </div>
       {/if}
     </div>
-  {/if}
-</SettingsSection>
+  </SettingsSection>
+{/if}
 
 <style>
-  h3 {
-    margin: 0 0 10px;
-    font-size: 14px;
-  }
   .small {
     font-size: 12px;
   }
@@ -323,7 +365,7 @@
   }
   .grid {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
     gap: 12px;
   }
   .grid label {
@@ -353,14 +395,47 @@
     gap: 8px;
     margin-top: 14px;
   }
-  .tester {
-    margin-top: 18px;
-    padding-top: 16px;
-    border-top: 1px solid var(--border);
+  .sandbox-link {
+    all: unset;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 20px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    cursor: pointer;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .sandbox-link:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+  }
+  .sandbox-link:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .sandbox-link > :global(svg:first-child) {
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+  .sandbox-link > :global(svg:last-child) {
+    color: var(--text-faint);
+    flex-shrink: 0;
+  }
+  .sandbox-link .grow {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
   .test-row {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
+  }
+  .test-row .grow {
+    flex-basis: 200px;
   }
   .grow {
     flex: 1;
@@ -382,7 +457,7 @@
   }
   .bar {
     display: grid;
-    grid-template-columns: 150px 1fr 44px;
+    grid-template-columns: minmax(90px, 150px) 1fr 44px;
     align-items: center;
     gap: 10px;
     font-size: 12px;
@@ -401,5 +476,16 @@
   }
   .err {
     color: var(--danger);
+  }
+  .flags {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+  }
+  .flag {
+    height: 18px;
+    font-size: 11px;
+    padding: 0 6px;
   }
 </style>

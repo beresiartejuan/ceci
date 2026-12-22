@@ -20,8 +20,6 @@ interface Streaming {
   reasoning: string;
   /** Comandos del paso actual (con decisión y resultado a medida que llegan). */
   calls: ToolCallRecord[];
-  /** callId → approvalId de los comandos esperando tu respuesta. */
-  approvals: Record<string, string>;
   /** Recuerdos que se le dieron al modelo (hasta que se guarde el primer paso). */
   recalled: MemoryHit[];
   /** Se está resumiendo el historial. */
@@ -43,6 +41,8 @@ class ChatStore {
   error = $state<string | null>(null);
   /** Permitir comandos en los mensajes que se envíen (si están habilitados). */
   allowTools = $state(true);
+  /** Rutina que está corriendo en el chat: mientras tanto no se puede escribir. */
+  routine = $state<{ id: string; name: string } | null>(null);
   private listening = false;
 
   toolsEnabled = $derived(!!this.settings?.tools.enabled);
@@ -133,7 +133,7 @@ class ChatStore {
 
   /** Resume ya el historial viejo (sin esperar al umbral). */
   async compactNow() {
-    if (this.streaming || this.compacting) return;
+    if (this.streaming || this.routine || this.compacting) return;
     this.compacting = true;
     try {
       this.current = await api.compactChat();
@@ -145,7 +145,7 @@ class ChatStore {
 
   /** Borra el historial (en el worker). */
   async clear() {
-    if (this.streaming) return;
+    if (this.streaming || this.routine) return;
     await api.clearChat();
     if (this.current) this.current.messages = [];
     this.loadContext();
@@ -154,7 +154,7 @@ class ChatStore {
   /** Devuelve false si no se pudo enviar (para no perder el texto). */
   async send(text: string): Promise<boolean> {
     const content = text.trim();
-    if (!content || this.streaming || !this.providerId || !this.model.trim()) return false;
+    if (!content || this.streaming || this.routine || !this.providerId || !this.model.trim()) return false;
     this.error = null;
     try {
       if (!this.current) this.current = { updatedAt: 0, providerId: null, model: null, messages: [] };
@@ -163,7 +163,7 @@ class ChatStore {
       conv.messages.push(userMsg);
 
       const requestId = crypto.randomUUID();
-      this.streaming = { requestId, content: "", reasoning: "", calls: [], approvals: {}, recalled: [], compacting: false };
+      this.streaming = { requestId, content: "", reasoning: "", calls: [], recalled: [], compacting: false };
       try {
         await api.chatSend(requestId, {
           content,
@@ -192,18 +192,6 @@ class ChatStore {
     this.streaming = null;
     // El worker guarda lo que llegó hasta el corte: recargamos para verlo.
     setTimeout(() => this.loadChat(), 600);
-  }
-
-  async answerApproval(callId: string, approve: boolean) {
-    const s = this.streaming;
-    const approvalId = s?.approvals[callId];
-    if (!s || !approvalId) return;
-    delete s.approvals[callId];
-    try {
-      await api.aiAnswerApproval(approvalId, approve);
-    } catch (e) {
-      this.error = errorMessage(e);
-    }
   }
 
   private upsertCall(s: Streaming, call: ToolCallRecord) {
@@ -239,11 +227,6 @@ class ChatStore {
         break;
       case "toolCall":
         this.upsertCall(s, ev.call);
-        if (ev.call.decision?.by !== "pending") delete s.approvals[ev.call.id];
-        break;
-      case "approvalRequired":
-        this.upsertCall(s, ev.call);
-        s.approvals[ev.call.id] = ev.approvalId;
         break;
       case "stepDone":
         // Paso intermedio guardado: pasa al historial y arranca el siguiente.
@@ -251,7 +234,6 @@ class ChatStore {
         s.content = "";
         s.reasoning = "";
         s.calls = [];
-        s.approvals = {};
         s.recalled = [];
         break;
       case "done":

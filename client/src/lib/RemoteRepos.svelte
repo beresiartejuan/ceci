@@ -70,7 +70,7 @@
     <Icon name="github" size={36} />
     <h3>Conectá tu cuenta de GitHub</h3>
     <p>Para ver y descargar tus repos privados, el worker necesita estar logueado con <span class="mono">gh</span>.</p>
-    <button class="btn primary" onclick={() => (app.view = "settings")}>Configurar cuenta</button>
+    <button class="btn primary" onclick={() => app.openSettings("github")}>Configurar cuenta</button>
   </div>
 {:else}
   <div class="toolbar">

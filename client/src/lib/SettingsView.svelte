@@ -1,327 +1,361 @@
 <script lang="ts">
-  import { openUrl } from "@tauri-apps/plugin-opener";
-  import { app } from "./store.svelte";
-  import { api } from "./api";
-  import { formatBytes } from "./format";
+  // Ajustes: grilla de accesos rápidos (una tarjeta por sección con su estado)
+  // y, al elegir una, la sección completa con un selector para saltar entre ellas.
+  import { untrack } from "svelte";
+  import { app, type SettingsTab } from "./store.svelte";
+  import { chat } from "./chat.svelte";
+  import { formatGb } from "./format";
   import Icon from "./Icon.svelte";
-  import SettingsSection from "./SettingsSection.svelte";
+  import SettingsWorker from "./SettingsWorker.svelte";
+  import SettingsRepos from "./SettingsRepos.svelte";
+  import SettingsGithub from "./SettingsGithub.svelte";
   import AiAgent from "./AiAgent.svelte";
   import AiMemory from "./AiMemory.svelte";
   import AiProviders from "./AiProviders.svelte";
   import AiTools from "./AiTools.svelte";
+  import AiSandbox from "./AiSandbox.svelte";
 
-  let workerUrl = $state(app.settings?.workerUrl ?? "");
-  let root = $state(app.status?.githubRoot ?? "");
-  let token = $state("");
-  let savingRoot = $state(false);
-  let loggingIn = $state(false);
-  let showToken = $state(false);
-  let confirmLogout = $state(false);
+  type Level = "ok" | "warn" | "off";
 
-  // Rellenar cuando llegan los datos del worker (si el usuario no editó).
-  let rootTouched = false;
-  $effect(() => {
-    const r = app.status?.githubRoot;
-    if (!rootTouched && r) root = r;
+  interface Tile {
+    icon: string;
+    title: string;
+    summary: string;
+    level: Level;
+    /** Aviso corto (badge) cuando algo necesita atención. */
+    note?: string;
+  }
+
+  const GROUPS: { title: string; ids: SettingsTab[] }[] = [
+    { title: "Conexión", ids: ["worker", "repos", "github"] },
+    { title: "Inteligencia artificial", ids: ["providers", "agent", "memory", "tools", "sandbox"] },
+  ];
+  const ORDER = GROUPS.flatMap((g) => g.ids);
+  const LEVEL_TEXT: Record<Level, string> = { ok: "Listo", warn: "Necesita atención", off: "Desactivado o sin datos" };
+
+  const kTokens = (n: number) => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
+
+  let tiles = $derived.by((): Record<SettingsTab, Tile> => {
+    const st = app.status;
+    const ai = chat.settings;
+    const noAi = { summary: app.connected ? "Cargando…" : "Sin conexión", level: "off" as Level };
+
+    const worker: Tile = { icon: "server", title: "Worker", summary: "Sin conexión", level: "warn" };
+    if (!app.settings?.workerUrl) worker.summary = "Sin configurar";
+    else if (app.connected && st) Object.assign(worker, { summary: `Conectado · ${st.hostname}`, level: "ok" });
+    else if (app.connected === null) Object.assign(worker, { summary: "Conectando…", level: "off" });
+
+    const repos: Tile = { icon: "folder", title: "Carpeta de repos", summary: "Sin conexión", level: "off" };
+    if (st) {
+      if (st.githubRoot) Object.assign(repos, { summary: st.githubRoot, level: "ok" });
+      else Object.assign(repos, { summary: "Sin configurar", level: "warn" });
+    }
+
+    const github: Tile = { icon: "github", title: "Cuenta de GitHub", summary: "Sin conexión", level: "off" };
+    if (st) {
+      if (!st.gh.installed) Object.assign(github, { summary: "gh no está instalado", level: "warn" });
+      else if (st.gh.loggedIn) Object.assign(github, { summary: st.gh.account ?? "Con sesión", level: "ok" });
+      else Object.assign(github, { summary: "Sin sesión", level: "warn" });
+    }
+
+    const providers: Tile = { icon: "key", title: "Proveedores de IA", ...noAi };
+    const agent: Tile = { icon: "sparkles", title: "Agente principal", ...noAi };
+    const memory: Tile = { icon: "brain", title: "Memoria", ...noAi };
+    const tools: Tile = { icon: "terminal", title: "Comandos de la IA", ...noAi };
+    const sandbox: Tile = { icon: "shield", title: "Aislamiento y límites", ...noAi };
+
+    if (ai) {
+      const n = ai.providers.length;
+      const def = ai.providers.find((p) => p.id === ai.defaultProvider)?.name;
+      if (!n) Object.assign(providers, { summary: "Sin proveedores", level: "warn" });
+      else
+        Object.assign(providers, {
+          summary: `${n} ${n === 1 ? "proveedor" : "proveedores"} · por defecto ${def ?? "ninguno"}`,
+          level: def ? "ok" : "warn",
+        });
+
+      Object.assign(agent, {
+        summary: `${ai.agent.name || "Ceci"} · ${kTokens(ai.agent.contextLimit)} tokens de contexto`,
+        level: "ok",
+      });
+
+      const m = ai.memory;
+      if (!m.enabled) Object.assign(memory, { summary: "Desactivada", level: "off" });
+      else if (!m.providerId)
+        Object.assign(memory, { summary: "Activada · sin proveedor", level: "warn", note: "Falta el proveedor" });
+      else Object.assign(memory, { summary: `Activada · ${m.model}`, level: "ok" });
+
+      const t = ai.tools;
+      if (t.enabled) Object.assign(tools, { summary: `Activados · confianza ${t.trustLevel}`, level: "ok" });
+      else Object.assign(tools, { summary: "Desactivados", level: "off" });
+
+      const sb = t.sandbox;
+      if (sb) {
+        const parts = [sb.limits ? `${formatGb(sb.memoryMaxMb)} · ${sb.cpuPercent} % CPU` : "Sin límites"];
+        if (!sb.isolate) parts.push("sin aislar");
+        sandbox.summary = parts.join(" · ");
+        sandbox.level = sb.isolate || sb.limits ? "ok" : "off";
+        const s = app.sandbox;
+        let note: string | undefined;
+        if (s && sb.isolate && !s.bwrap) note = "Falta bubblewrap";
+        else if (s && sb.limits && !s.systemdRun) note = "Falta systemd-run";
+        else if (s?.testError) note = "La prueba falló";
+        if (note) Object.assign(sandbox, { level: "warn", note });
+      }
+    }
+
+    return { worker, repos, github, providers, agent, memory, tools, sandbox };
   });
 
-  let gh = $derived(app.status?.gh);
-  let loginJob = $derived(app.loginJob);
-  let disk = $derived(app.status?.disk);
+  // Estado del aislamiento para su tarjeta (la sección lo prueba sola al abrirse).
+  $effect(() => {
+    if (app.connected)
+      untrack(() => {
+        if (!app.sandbox && !app.sandboxLoading && app.settingsTab !== "sandbox") app.refreshSandbox();
+      });
+  });
 
-  async function saveUrl() {
-    const s = await app.run(() => api.setWorkerUrl(workerUrl), "Dirección del worker guardada");
-    if (s) {
-      app.settings = s;
-      app.connected = null;
-      app.refreshAll();
-    }
-  }
-
-  async function saveRoot() {
-    savingRoot = true;
-    const cfg = await app.run(() => api.setGithubRoot(root), "Carpeta de repos actualizada");
-    savingRoot = false;
-    if (cfg) {
-      root = cfg.githubRoot ?? "";
-      rootTouched = false;
-      await app.refreshStatus();
-    }
-  }
-
-  async function startDeviceLogin() {
-    const job = await app.run(() => api.loginDevice());
-    if (job) app.upsertJob(job);
-  }
-
-  async function loginWithToken() {
-    loggingIn = true;
-    const ok = await app.run(() => api.loginToken(token), "Cuenta de GitHub configurada");
-    loggingIn = false;
-    if (ok !== undefined) {
-      token = "";
-      showToken = false;
-    }
-  }
-
-  async function logout() {
-    confirmLogout = false;
-    await app.run(() => api.logout(), "Sesión de GitHub cerrada en el worker");
-  }
-
-  function copy(text: string) {
-    navigator.clipboard.writeText(text).then(() => app.toast("info", "Código copiado"));
-  }
+  // Al cambiar de sección, volver arriba.
+  let root = $state<HTMLElement>();
+  $effect(() => {
+    void app.settingsTab;
+    untrack(() => root?.closest("main")?.scrollTo({ top: 0 }));
+  });
 </script>
 
-<header class="page-head">
-  <div>
-    <h1>Ajustes</h1>
-    <p class="dim">Worker, carpeta de repos, cuenta de GitHub, agente, memoria y comandos de la IA</p>
-  </div>
-</header>
-
-<div class="sections">
-  <!-- ------------------------------------------------ worker -->
-  <SettingsSection icon="server" title="Worker">
-    {#snippet description()}
-      Dirección del worker dentro de tu tailnet (Tailscale / MagicDNS). Se guarda en <span class="mono">~/.config/ceci/client.json</span>.
-    {/snippet}
-    <form class="field-row" onsubmit={(e) => { e.preventDefault(); saveUrl(); }}>
-      <input class="input mono grow" bind:value={workerUrl} placeholder="http://mi-worker:7878" />
-      <button class="btn primary" disabled={workerUrl === app.settings?.workerUrl}>Guardar</button>
-    </form>
-    {#if app.status}
-      <dl class="facts">
-        <dt>Host</dt><dd>{app.status.hostname}</dd>
-        <dt>Versión</dt><dd>ceci-worker {app.status.version}</dd>
-        <dt>git</dt><dd>{app.status.gitVersion ?? "no instalado"}</dd>
-        <dt>gh</dt><dd>{gh?.version ?? "no instalado"}</dd>
-        {#if disk}
-          <dt>Disco</dt>
-          <dd class="disk">
-            <div class="progress">
-              <div style="width: {(1 - disk.availableBytes / disk.totalBytes) * 100}%"></div>
-            </div>
-            {formatBytes(disk.availableBytes)} libres de {formatBytes(disk.totalBytes)}
-          </dd>
-        {/if}
-      </dl>
-    {:else if app.settings?.workerUrl}
-      <p class="status-line error"><Icon name="alert" size={14} /> Sin conexión con el worker</p>
-    {/if}
-  </SettingsSection>
-
-  <!-- ------------------------------------------------ carpeta -->
-  <SettingsSection icon="folder" title="Carpeta de repos">
-    {#snippet description()}
-      Ruta en el worker con la estructura <span class="mono">{"{carpeta}/{usuario}/{repo}"}</span>. Se crea si no existe. Podés usar <span class="mono">~</span>.
-    {/snippet}
-    <form class="field-row" onsubmit={(e) => { e.preventDefault(); saveRoot(); }}>
-      <input
-        class="input mono grow"
-        bind:value={root}
-        oninput={() => (rootTouched = true)}
-        placeholder="~/github"
-        disabled={!app.status}
-      />
-      <button class="btn primary" disabled={!app.status || savingRoot || !root.trim() || root === app.status?.githubRoot}>
-        {#if savingRoot}<Icon name="loader" size={14} class="spin" />{/if} Guardar
-      </button>
-    </form>
-  </SettingsSection>
-
-  <!-- ------------------------------------------------ github -->
-  <SettingsSection icon="github" title="Cuenta de GitHub">
-    {#snippet description()}
-      Se configura con <span class="mono">gh</span> en el worker; el token nunca sale de esa máquina.
-    {/snippet}
-
-    {#if !app.status}
-      <p class="faint">Conectate al worker para ver el estado.</p>
-    {:else if !gh?.installed}
-      <p class="status-line error"><Icon name="alert" size={14} /> gh no está instalado en el worker</p>
-    {:else if gh.loggedIn}
-      <div class="account">
-        <div class="avatar">{gh.account?.[0]?.toUpperCase() ?? "?"}</div>
-        <div class="grow">
-          <strong>{gh.account}</strong>
-          <div class="faint small">Logueado en github.com · git por HTTPS</div>
-        </div>
-        {#if confirmLogout}
-          <span class="dim small">¿Seguro?</span>
-          <button class="btn sm" onclick={() => (confirmLogout = false)}>No</button>
-          <button class="btn sm solid-danger" onclick={logout}>Cerrar sesión</button>
-        {:else}
-          <button class="btn sm danger" onclick={() => (confirmLogout = true)}>
-            <Icon name="logout" size={14} /> Cerrar sesión
-          </button>
-        {/if}
+<div class="settings" bind:this={root}>
+  {#if !app.settingsTab}
+    <header class="page-head">
+      <div>
+        <h1>Ajustes</h1>
+        <p class="dim">Elegí una sección para configurarla</p>
       </div>
-    {:else if loginJob}
-      <div class="device">
-        {#if loginJob.deviceCode}
-          <p>Entrá a la página de GitHub e ingresá este código:</p>
-          <div class="code-row">
-            <span class="code mono">{loginJob.deviceCode.code}</span>
-            <button class="btn sm icon" title="Copiar" onclick={() => copy(loginJob!.deviceCode!.code)}>
-              <Icon name="copy" size={14} />
+    </header>
+
+    {#each GROUPS as g}
+      <section class="group">
+        <h2 class="group-title">{g.title}</h2>
+        <div class="tiles">
+          {#each g.ids as id}
+            {const t = $derived(tiles[id])}
+            <button class="tile" onclick={() => (app.settingsTab = id)}>
+              <span class="tile-top">
+                <span class="tile-icon"><Icon name={t.icon} size={18} /></span>
+                {#if t.note}<span class="badge warn">{t.note}</span>{/if}
+                <span class={["dot", t.level]} title={LEVEL_TEXT[t.level]}></span>
+              </span>
+              <strong>{t.title}</strong>
+              <span class={["summary", { mono: id === "repos" && t.level === "ok" }]} title={t.summary}>{t.summary}</span>
             </button>
-          </div>
-          <button class="btn primary" onclick={() => openUrl(loginJob!.deviceCode!.url)}>
-            <Icon name="external" size={14} /> Abrir {loginJob.deviceCode.url.replace("https://", "")}
+          {/each}
+        </div>
+      </section>
+    {/each}
+  {:else}
+    {const tab = $derived(app.settingsTab)}
+    <header class="detail-head">
+      <button class="btn ghost sm back" onclick={() => (app.settingsTab = null)}>← Ajustes</button>
+      <nav class="pills" aria-label="Secciones de Ajustes">
+        {#each ORDER as id}
+          {const t = $derived(tiles[id])}
+          <button
+            class={["pill", { on: tab === id }]}
+            aria-current={tab === id ? "page" : undefined}
+            onclick={() => (app.settingsTab = id)}
+          >
+            <Icon name={t.icon} size={13} />
+            {t.title}
+            {#if t.level === "warn"}<span class="dot warn" title={LEVEL_TEXT.warn}></span>{/if}
           </button>
-          <p class="faint small"><Icon name="loader" size={12} class="spin" /> Esperando que autorices en GitHub…</p>
-        {:else}
-          <p class="faint"><Icon name="loader" size={14} class="spin" /> Pidiendo código a GitHub…</p>
-        {/if}
-      </div>
-    {:else}
-      <div class="login-options">
-        <div class="option">
-          <h3>Login con el navegador <span class="badge accent">recomendado</span></h3>
-          <p class="dim small">El worker pide un código a GitHub y lo autorizás desde esta compu.</p>
-          <button class="btn primary" onclick={startDeviceLogin}><Icon name="github" size={14} /> Iniciar login</button>
-        </div>
-        <div class="option">
-          <h3>Token personal</h3>
-          <p class="dim small">Un token con permisos <span class="mono">repo</span>, <span class="mono">read:org</span>.</p>
-          {#if showToken}
-            <form class="field-row" onsubmit={(e) => { e.preventDefault(); loginWithToken(); }}>
-              <input class="input mono grow" type="password" bind:value={token} placeholder="ghp_…" />
-              <button class="btn primary" disabled={!token.trim() || loggingIn}>Guardar</button>
-            </form>
-          {:else}
-            <button class="btn" onclick={() => (showToken = true)}><Icon name="key" size={14} /> Usar token</button>
-          {/if}
-        </div>
-      </div>
-    {/if}
-  </SettingsSection>
+        {/each}
+      </nav>
+    </header>
 
-  <!-- ------------------------------------------------ IA -->
-  <AiAgent />
-  <AiProviders />
-  <AiMemory />
-  <AiTools />
+    <div class="sections">
+      {#if tab === "worker"}
+        <SettingsWorker />
+      {:else if tab === "repos"}
+        <SettingsRepos />
+      {:else if tab === "github"}
+        <SettingsGithub />
+      {:else if tab === "providers"}
+        <AiProviders />
+      {:else if tab === "agent"}
+        <AiAgent />
+      {:else if tab === "memory"}
+        <AiMemory />
+      {:else if tab === "tools"}
+        <AiTools />
+      {:else}
+        <AiSandbox />
+      {/if}
+    </div>
+  {/if}
 </div>
 
 <style>
+  .settings {
+    container-type: inline-size;
+    min-width: 0;
+  }
+
+  /* ---------- grilla de accesos rápidos ---------- */
+  .group {
+    max-width: 1040px;
+  }
+  .group + .group {
+    margin-top: 26px;
+  }
+  .group-title {
+    margin: 0 0 10px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-faint);
+  }
+  .tiles {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  @container (min-width: 520px) {
+    .tiles {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @container (min-width: 820px) {
+    .tiles {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+  .tile {
+    all: unset;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    padding: 16px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .tile:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+  }
+  .tile:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .tile-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .tile-icon {
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    border-radius: var(--radius-sm);
+    background: var(--accent-soft);
+    color: var(--accent);
+    margin-right: auto;
+  }
+  .tile strong {
+    font-size: 14px;
+  }
+  .summary {
+    font-size: 12.5px;
+    color: var(--text-dim);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    background: var(--text-faint);
+  }
+  .dot.ok {
+    background: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .dot.warn {
+    background: var(--warn);
+    box-shadow: 0 0 0 3px var(--warn-soft);
+  }
+  .dot.off {
+    background: transparent;
+    border: 1.5px solid var(--text-faint);
+  }
+
+  /* ---------- sección abierta ---------- */
+  .detail-head {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 12px;
+    margin-bottom: 18px;
+    max-width: 760px;
+  }
+  .back {
+    margin-left: -10px;
+    color: var(--text-dim);
+  }
+  .back:hover {
+    color: var(--text);
+  }
+  .pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .pill {
+    all: unset;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    font-size: 12.5px;
+    color: var(--text-dim);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+  .pill:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+  .pill:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .pill.on {
+    background: var(--accent-soft);
+    border-color: var(--accent-ring);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .pill .dot {
+    width: 6px;
+    height: 6px;
+    box-shadow: none;
+  }
   .sections {
     display: flex;
     flex-direction: column;
     gap: 16px;
     max-width: 760px;
-  }
-  h3 {
-    margin: 0 0 4px;
-    font-size: 14px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .field-row {
-    display: flex;
-    gap: 8px;
-  }
-  .grow {
-    flex: 1;
-  }
-  .small {
-    font-size: 12.5px;
-  }
-  .facts {
-    display: grid;
-    grid-template-columns: 90px 1fr;
-    gap: 6px 12px;
-    margin: 16px 0 0;
-    font-size: 13px;
-  }
-  .facts dt {
-    color: var(--text-faint);
-  }
-  .facts dd {
-    margin: 0;
-  }
-  .disk {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-  .disk .progress {
-    width: 140px;
-  }
-  .status-line {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin: 12px 0 0;
-  }
-  .status-line.error {
-    color: var(--danger);
-  }
-  .account {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 12px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-hover);
-  }
-  .avatar {
-    width: 36px;
-    height: 36px;
-    border-radius: 50%;
-    display: grid;
-    place-items: center;
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-weight: 700;
-  }
-  .login-options {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 12px;
-  }
-  .option {
-    padding: 14px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 8px;
-  }
-  .option p {
-    margin: 0;
-  }
-  .option .field-row {
-    width: 100%;
-  }
-  .device {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 12px;
-    padding: 16px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-hover);
-  }
-  .device p {
-    margin: 0;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .code-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-  .code {
-    font-size: 28px;
-    font-weight: 700;
-    letter-spacing: 0.12em;
-    color: var(--accent);
   }
 </style>
