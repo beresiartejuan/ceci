@@ -1,0 +1,52 @@
+# Arquitectura
+
+```
+client (Tauri 2 + SvelteKit)  ──HTTP + SSE sobre Tailscale──▶  worker (Rust, axum)
+        │                                                          │
+        └──────────── crates/protocol (tipos serde compartidos) ───┘
+```
+
+- **worker**: daemon Rust (axum + tokio) sin interfaz. Escucha **solo** en la IP de Tailscale de la máquina, gestiona los repos clonados en `{githubRoot}/{usuario}/{repo}`, usa el CLI `gh` para hablar con GitHub y corre el agente de IA. Se instala como servicio systemd de usuario.
+- **client**: app de escritorio Tauri 2. El backend en Rust (`client/src-tauri`) habla con el worker y expone comandos tipados al frontend en Svelte 5 (runes); también reenvía los streams SSE (eventos y respuestas del chat) como eventos de Tauri.
+- **protocol** (`crates/protocol`): tipos de la API compartidos (serde, `camelCase`), así worker y cliente no pueden desincronizarse.
+
+## Mapa de módulos
+
+### Worker (`worker/src/`)
+
+| Módulo | Responsabilidad |
+|---|---|
+| `main.rs` | Arranque: config, bind a la IP de Tailscale (con reintentos), cierre ordenado con SIGTERM. |
+| `routes/` | Handlers HTTP por área: `system`, `repos`, `files`, `ai`, `chat`, `memory`. Cada módulo expone su `router()`. |
+| `state.rs` | `AppState` compartido, `AppError`/`ApiResult` y cambios atómicos de config. |
+| `config.rs` | `worker.json`: lectura, migraciones de versiones viejas y guardado atómico con permisos `600`. |
+| `agent.rs` | Bucle del agente: pasos, herramientas, aprobaciones, persistencia de cada paso. |
+| `context.rs` | Estimación de tokens, armado del contexto, compactación y límite duro. |
+| `memory.rs` | Memoria semántica: embeddings, similitud coseno, deduplicación, reindexado. |
+| `ai.rs` | Cliente genérico para APIs estilo OpenAI: chat en streaming, modelos, embeddings, tool calling. |
+| `decisions.rs` | Juez de comandos: reglas fijas, Decisions API y política por nivel de confianza. |
+| `exec.rs` | Ejecución de comandos con timeout, cancelación por grupo de procesos y salida recortada. |
+| `chats.rs` | Persistencia del chat principal (`chat.json`). |
+| `repos.rs`, `gh.rs`, `jobs.rs` | Repos locales, CLI de GitHub y operaciones largas (clone, pull, login) con progreso. |
+| `files.rs` | Búsqueda de archivos en paralelo con el crate `ignore`. |
+| `power.rs` | Apagado con `sudo -S -k poweroff`. |
+| `cmd.rs` | Helpers para correr procesos. |
+
+### Cliente
+
+| Parte | Responsabilidad |
+|---|---|
+| `client/src-tauri/src/lib.rs` | Comandos Tauri (uno por ruta del worker), loop SSE de eventos con reconexión, stream del chat con cancelación. |
+| `client/src/lib/store.svelte.ts` | Estado global: conexión, repos, operaciones en curso, avisos. |
+| `client/src/lib/chat.svelte.ts` | Estado del chat: historial, respuesta en vivo, aprobaciones, contexto. |
+| `client/src/lib/*.svelte` | Vistas (repos, GitHub, archivos, chat, ajustes) y componentes. |
+| `client/src/app.css` | Tema (tokens de color) y estilos base. |
+
+## Flujo de una respuesta del agente
+
+1. El cliente manda `POST /api/ai/chat/messages`. El worker guarda el mensaje y abre un stream SSE.
+2. El agente busca recuerdos relevantes (si la memoria está activa) y arma el mensaje de sistema.
+3. En cada paso arma el contexto, compacta si pasó el umbral, recorta si pasa el límite y llama al modelo en streaming.
+4. Si el modelo pide herramientas, cada comando pasa por el juez; los que necesitan aprobación quedan esperando la respuesta del usuario (`POST /api/ai/approvals/{id}`).
+5. Cada paso se guarda en `chat.json` y se emite al cliente (`stepDone`, `done`, `toolCall`, `context`, `compacted`, …).
+6. Si el cliente cancela, se corta la conexión: el worker corta la petición al proveedor, mata los comandos en curso y guarda lo que llegó.

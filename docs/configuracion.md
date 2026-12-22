@@ -1,0 +1,53 @@
+# Configuración
+
+Nada de configuración vive en el repo: todo está en `~/.config/ceci/` (o en `$CECI_CONFIG_DIR`). Hay ejemplos en [`config/`](../config/).
+
+| Archivo | Máquina | Contenido |
+|---|---|---|
+| `worker.json` | worker | `githubRoot`, `ai` (proveedores, agente, memoria, comandos) y opcionalmente `port` (7878 por defecto) o `bind` (`ip:puerto`) |
+| `client.json` | cliente | `workerUrl`, por ejemplo `http://mi-worker:7878` |
+| `deploy.env` | cliente | `CECI_WORKER_HOST`, el host SSH del worker |
+
+Casi todo se cambia desde la app, en **Ajustes**, y el worker lo guarda en `worker.json`.
+
+- `worker.json` se escribe de forma atómica con permisos `600`, porque puede contener claves.
+- Si el archivo existe pero es inválido, el worker **no arranca** y lo dice en el log, en lugar de seguir con valores por defecto y pisarlo al primer cambio.
+- Las versiones viejas se migran solas (por ejemplo, `ai.systemPrompt` pasa a ser el perfil del agente).
+
+## Datos
+
+En `~/.local/share/ceci/` del worker (o `$CECI_DATA_DIR`):
+
+| Archivo | Contenido |
+|---|---|
+| `chat.json` | Historial completo del agente, con los resúmenes de compactación. |
+| `memory.json` | Recuerdos con sus embeddings. |
+
+## Variables de entorno
+
+Tienen prioridad sobre los archivos.
+
+| Variable | Dónde | |
+|---|---|---|
+| `CECI_CONFIG_DIR` | worker y cliente | carpeta de configuración |
+| `CECI_DATA_DIR` | worker | carpeta de datos |
+| `CECI_BIND` | worker | dirección completa `ip:puerto` donde escuchar |
+| `CECI_PORT` | worker | puerto (si no se define `CECI_BIND`) |
+| `CECI_WORKER_URL` | cliente | dirección del worker |
+| `CECI_WORKER_HOST` | deploy | host SSH del worker |
+| `RUST_LOG` | worker | nivel de logs (`info` por defecto) |
+
+## Proveedores de IA
+
+Cada proveedor necesita una `baseUrl` compatible con OpenAI (sin `/chat/completions`) y, si corresponde, una clave, en `apiKey` o en una variable de entorno del worker con `apiKeyEnv`. `headers` agrega headers extra a cada request.
+
+| Proveedor | `baseUrl` |
+|---|---|
+| OpenRouter | `https://openrouter.ai/api/v1` |
+| OpenAI | `https://api.openai.com/v1` |
+| Groq | `https://api.groq.com/openai/v1` |
+| Gemini | `https://generativelanguage.googleapis.com/v1beta/openai` |
+| DeepSeek | `https://api.deepseek.com/v1` |
+| Ollama (en el worker) | `http://localhost:11434/v1` |
+
+Ejemplo completo en [`config/worker.example.json`](../config/worker.example.json). La configuración del agente, la memoria y los comandos se explica en [El agente](agente.md).
