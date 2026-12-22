@@ -48,6 +48,27 @@ impl Drop for ChatBusy {
     }
 }
 
+/// Proveedor y modelo del chat principal (los últimos usados, o los por defecto).
+pub fn chat_model(st: &AppState) -> anyhow::Result<(ProviderConfig, String)> {
+    let conv = crate::chats::load()?;
+    let ai_cfg = st.config.read().unwrap().ai.clone();
+    let provider_id = conv
+        .provider_id
+        .clone()
+        .or(ai_cfg.default_provider.clone())
+        .ok_or_else(|| anyhow::anyhow!("no hay ningún proveedor de IA configurado"))?;
+    let provider = ai_cfg
+        .provider(&provider_id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no existe el proveedor {provider_id}"))?;
+    let model = conv
+        .model
+        .clone()
+        .or(provider.default_model.clone())
+        .ok_or_else(|| anyhow::anyhow!("no hay modelo elegido: mandá un mensaje en el chat primero"))?;
+    Ok((provider, model))
+}
+
 /// Turno del agente sobre `conv` (que ya termina con el pedido), con el
 /// perfil, las herramientas y la memoria de la config actual.
 pub fn build(

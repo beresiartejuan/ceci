@@ -3,6 +3,8 @@
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { chat } from "./chat.svelte";
+import { security } from "./security.svelte";
+import { isRunning } from "./securityUi";
 import { errorMessage } from "./format";
 import type {
   Job,
@@ -15,7 +17,7 @@ import type {
   WorkerStatus,
 } from "./types";
 
-export type View = "local" | "github" | "files" | "chat" | "routines" | "settings";
+export type View = "local" | "github" | "files" | "chat" | "routines" | "security" | "settings";
 
 /** Secciones de Ajustes (null = la grilla de accesos rápidos). */
 export type SettingsTab = "worker" | "repos" | "github" | "providers" | "agent" | "memory" | "tools" | "sandbox";
@@ -121,6 +123,16 @@ class AppStore {
         chat.loadChat();
         this.refreshRoutines();
         break;
+      case "securityScanChanged": {
+        const prev = security.statusOf(ev.id);
+        security.onChanged(ev.id, ev.status);
+        // Si terminó mientras mirabas otra cosa, se avisa.
+        if (prev && isRunning(prev) && !isRunning(ev.status) && this.view !== "security") {
+          if (ev.status === "done") this.toast("ok", "Terminó el escaneo de seguridad: el informe está en Seguridad");
+          else if (ev.status === "failed") this.toast("error", "El escaneo de seguridad falló: mirá el detalle en Seguridad");
+        }
+        break;
+      }
     }
   }
 
@@ -165,6 +177,7 @@ class AppStore {
     await this.refreshStatus();
     this.refreshRepos();
     this.refreshRoutines(true);
+    security.resync();
     api.listJobs().then((j) => (this.jobs = j.filter((x) => x.state.type === "running"))).catch(() => {});
     if (this.view === "github") this.refreshRemote();
   }

@@ -13,6 +13,7 @@ ceci es una app personal para dos máquinas Linux conectadas por [Tailscale](htt
   - **Recuerda** lo que le contás entre conversaciones, con una memoria semántica que corre en tu servidor.
   - **No se queda sin contexto**: cuando la conversación crece, resume lo viejo y sigue.
 - ⏰ **Rutinas** — Dale tareas para que haga sola: todos los días a cierta hora, una vez en una fecha, o cuando pasa algo (al abrir la app, la primera vez en el día, al apagar el servidor). Por ejemplo, un resumen del servidor cada mañana o revisar que no queden cambios sin subir antes de apagar. También se las podés pedir en el chat («recordame…», «todos los lunes revisá…») y el resultado te lo deja ahí.
+- 🛡️ **Seguridad** — Un escaneo completo del servidor que lanzás vos cuando quieras (nunca solo): primero un relevamiento automático de unos 2 minutos (CPU y memoria todo el tiempo, procesos, la red tres veces con un minuto de diferencia, usuarios, SSH, arranque, actualizaciones, kernel, permisos, Docker…) y después un **agente de seguridad** aparte, con el mismo modelo del chat, que lo interpreta, hace sus propias pruebas de sólo lectura y te deja un informe con el riesgo general, los hallazgos y qué hacer primero.
 - ⏻ **Apagar el servidor** desde la app, con tu contraseña de sudo (que no se guarda en ningún lado).
 
 ## Cómo empezar
@@ -62,6 +63,6 @@ Para instalarla como aplicación (`.deb` o AppImage): `cd client && pnpm tauri b
 | [Arquitectura](docs/arquitectura.md) | Cómo está armado: worker, cliente y protocolo. |
 | [Configuración](docs/configuracion.md) | Archivos, variables de entorno y proveedores de IA. |
 | [El agente](docs/agente.md) | Contexto y compactación, memoria semántica, comandos y auto-aprobación. |
-| [Seguridad](docs/seguridad.md) | Qué protege ceci y qué no. |
+| [Seguridad](docs/seguridad.md) | Qué protege ceci y qué no, y cómo funciona el escaneo de seguridad. |
 | [API del worker](docs/api.md) | Todas las rutas HTTP. |
 | [Desarrollo](docs/desarrollo.md) | Chequeos, convenciones y despliegue. |

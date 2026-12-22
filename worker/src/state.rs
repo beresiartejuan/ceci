@@ -11,7 +11,7 @@ use ceci_protocol::{AiSettings, ApiError, WorkerEvent};
 use tokio::sync::broadcast;
 
 use crate::jobs::Jobs;
-use crate::{config, memory, routines};
+use crate::{config, memory, routines, security};
 
 /// Estado compartido por todos los handlers (barato de clonar).
 #[derive(Clone)]
@@ -26,6 +26,8 @@ pub struct AppState {
     pub memory: memory::Store,
     /// Rutinas del agente (por horario o por evento).
     pub routines: routines::Routines,
+    /// Escaneos de seguridad (a lo sumo uno a la vez).
+    pub security: security::Security,
     /// Evita dos intentos de apagado a la vez.
     pub powering_off: Arc<tokio::sync::Mutex<()>>,
 }

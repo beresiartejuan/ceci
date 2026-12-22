@@ -8,6 +8,8 @@
   import FileSearch from "$lib/FileSearch.svelte";
   import Chat from "$lib/Chat.svelte";
   import Routines from "$lib/Routines.svelte";
+  import Security from "$lib/Security.svelte";
+  import { security } from "$lib/security.svelte";
   import Toasts from "$lib/Toasts.svelte";
   import { chat } from "$lib/chat.svelte";
   import PowerOffDialog from "$lib/PowerOffDialog.svelte";
@@ -29,6 +31,7 @@
     { id: "files", label: "Archivos", icon: "search" },
     { id: "chat", label: chat.agentName, icon: "sparkles" },
     { id: "routines", label: "Rutinas", icon: "clock" },
+    { id: "security", label: "Seguridad", icon: "shield" },
     { id: "settings", label: "Ajustes", icon: "settings" },
   ]);
 
@@ -56,6 +59,7 @@
           {#if item.id === "local" && app.repos.length}<span class="count">{app.repos.length}</span>{/if}
           {#if item.id === "chat" && chat.routine}<Icon name="loader" size={12} class="spin nav-busy" />{/if}
           {#if item.id === "routines" && app.routines.length}<span class="count">{app.routines.length}</span>{/if}
+          {#if item.id === "security" && security.running}<Icon name="loader" size={12} class="spin nav-busy" />{/if}
         </button>
       {/each}
     </nav>
@@ -116,6 +120,8 @@
       <Chat />
     {:else if app.view === "routines"}
       <Routines />
+    {:else if app.view === "security"}
+      <Security />
     {:else}
       <SettingsView />
     {/if}

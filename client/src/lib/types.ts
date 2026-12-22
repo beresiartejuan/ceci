@@ -126,7 +126,8 @@ export type WorkerEvent =
   | { type: "routinesChanged" }
   | { type: "chatChanged" }
   | { type: "routineStarted"; id: string; name: string }
-  | { type: "routineFinished"; id: string; name: string; ok: boolean; error: string | null };
+  | { type: "routineFinished"; id: string; name: string; ok: boolean; error: string | null }
+  | { type: "securityScanChanged"; id: string; status: ScanStatus };
 
 // ---------------------------------------------------------------- IA
 
@@ -432,4 +433,198 @@ export interface RoutinePreview {
 export interface AppOpened {
   firstOfDay: boolean;
   routines: number;
+}
+
+// ---------------------------------------------------------------- seguridad
+//
+// Dos fases: 1) relevamiento mecánico (sin IA); 2) análisis del agente de
+// seguridad. Los tiempos de estos tipos están en MILISEGUNDOS Unix, salvo
+// `ProcessInfo.startedAt` (segundos).
+
+/** Gravedad de un hallazgo (de menor a mayor). */
+export type SecuritySeverity = "info" | "low" | "medium" | "high" | "critical";
+
+export interface SecurityFinding {
+  /** Clave estable (`ssh-password-auth`, `listen-all-11434`…). */
+  id: string;
+  severity: SecuritySeverity;
+  /** Área: red, procesos, recursos, usuarios, ssh, persistencia, paquetes, kernel, archivos, escritorio, sistema. */
+  category: string;
+  title: string;
+  detail: string;
+  evidence?: string | null;
+  recommendation?: string | null;
+}
+
+export type ScanStatus = "collecting" | "analyzing" | "done" | "failed" | "cancelled";
+
+export type StepState = "pending" | "running" | "done" | "skipped" | "failed";
+
+export interface ScanStep {
+  /** `system`, `resources`, `processes`, `network-1`… */
+  key: string;
+  label: string;
+  state: StepState;
+  note?: string | null;
+}
+
+export interface ResourceSample {
+  at: number;
+  /** CPU de toda la máquina, 0–100. */
+  cpuPercent: number;
+  memUsedMb: number;
+  swapUsedMb: number;
+  load1: number;
+}
+
+export interface DiskUsage {
+  mount: string;
+  device: string;
+  fs: string;
+  sizeMb: number;
+  usedMb: number;
+}
+
+export interface Temperature {
+  label: string;
+  celsius: number;
+}
+
+export interface ResourceReport {
+  cpus: number;
+  memoryTotalMb: number;
+  swapTotalMb: number;
+  samples: ResourceSample[];
+  cpuAvg: number;
+  cpuMax: number;
+  memAvgMb: number;
+  memMaxMb: number;
+  /** Carga a 1, 5 y 15 minutos. */
+  load: [number, number, number];
+  uptimeSecs: number;
+  disks: DiskUsage[];
+  temperatures: Temperature[];
+}
+
+export interface ProcessInfo {
+  pid: number;
+  ppid: number;
+  user: string;
+  name: string;
+  command: string;
+  exe?: string | null;
+  /** % de UN núcleo. */
+  cpuPercent: number;
+  memMb: number;
+  /** Segundos Unix. */
+  startedAt: number;
+  flags?: string[];
+}
+
+export interface ProcessReport {
+  total: number;
+  /** (usuario, cantidad), de más a menos. */
+  byUser: [string, number][];
+  topCpu: ProcessInfo[];
+  topMemory: ProcessInfo[];
+  suspicious: ProcessInfo[];
+}
+
+export type NetScope = "loopback" | "tailscale" | "lan" | "all" | "public";
+
+export interface NetSocket {
+  /** `tcp` o `udp`. */
+  proto: string;
+  localAddr: string;
+  localPort: number;
+  peerAddr?: string | null;
+  peerPort?: number | null;
+  state: string;
+  scope: NetScope;
+  process?: string | null;
+  pid?: number | null;
+}
+
+export interface NetworkSnapshot {
+  at: number;
+  listening: NetSocket[];
+  connections: NetSocket[];
+}
+
+export interface NetInterface {
+  name: string;
+  state: string;
+  addresses: string[];
+}
+
+export interface NetworkReport {
+  interfaces: NetInterface[];
+  /** Tres fotos con un minuto de diferencia. */
+  snapshots: NetworkSnapshot[];
+  changes: string[];
+  remotePeers: string[];
+  firewall: string;
+}
+
+export type CheckStatus = "ok" | "warn" | "bad" | "info";
+
+export interface ScanCheck {
+  label: string;
+  value: string;
+  status: CheckStatus;
+}
+
+export interface ScanSection {
+  key: string;
+  title: string;
+  checks: ScanCheck[];
+}
+
+export interface ScanData {
+  resources?: ResourceReport | null;
+  processes?: ProcessReport | null;
+  network?: NetworkReport | null;
+  sections: ScanSection[];
+  /** Hallazgos de las reglas fijas. */
+  findings: SecurityFinding[];
+}
+
+export interface SecurityReport {
+  risk: SecuritySeverity;
+  /** Markdown. */
+  summary: string;
+  findings: SecurityFinding[];
+  /** Próximos pasos, en orden de prioridad. */
+  actions: string[];
+}
+
+export interface SecurityAnalysis {
+  providerId: string;
+  model: string;
+  startedAt: number;
+  finishedAt?: number | null;
+  checks: ToolCallRecord[];
+  report?: SecurityReport | null;
+  error?: string | null;
+}
+
+export interface SecurityScan {
+  id: string;
+  startedAt: number;
+  finishedAt?: number | null;
+  status: ScanStatus;
+  steps: ScanStep[];
+  data: ScanData;
+  analysis?: SecurityAnalysis | null;
+  error?: string | null;
+}
+
+export interface SecurityScanSummary {
+  id: string;
+  startedAt: number;
+  finishedAt?: number | null;
+  status: ScanStatus;
+  risk?: SecuritySeverity | null;
+  /** Hallazgos por gravedad: [info, low, medium, high, critical]. */
+  counts: [number, number, number, number, number];
 }

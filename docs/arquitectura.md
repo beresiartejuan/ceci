@@ -17,7 +17,7 @@ client (Tauri 2 + SvelteKit)  ──HTTP + SSE sobre Tailscale──▶  worker 
 | Módulo | Responsabilidad |
 |---|---|
 | `main.rs` | Arranque: config, bind a la IP de Tailscale (con reintentos), cierre ordenado con SIGTERM. |
-| `routes/` | Handlers HTTP por área: `system`, `repos`, `files`, `ai`, `chat`, `memory`. Cada módulo expone su `router()`. |
+| `routes/` | Handlers HTTP por área: `system`, `repos`, `files`, `ai`, `chat`, `memory`, `routines`, `security`. Cada módulo expone su `router()`. |
 | `state.rs` | `AppState` compartido, `AppError`/`ApiResult` y cambios atómicos de config. |
 | `config.rs` | `worker.json`: lectura, migraciones de versiones viejas y guardado atómico con permisos `600`. |
 | `agent.rs` | Bucle del agente: pasos, herramientas (y su evaluación), persistencia de cada paso. |
@@ -27,10 +27,13 @@ client (Tauri 2 + SvelteKit)  ──HTTP + SSE sobre Tailscale──▶  worker 
 | `screen.rs` | Lista de vigilancia: separa el comando en comandos simples y lo marca o bloquea según programas, palabras clave y rutas sensibles. |
 | `decisions.rs` | Juez de comandos: Decisions API y política por nivel de confianza para lo marcado. |
 | `exec.rs` | Ejecución de comandos con timeout, cancelación por grupo de procesos y salida recortada. |
+| `sandbox.rs` | Aislamiento (bubblewrap) y límites (`systemd-run --scope`) de los comandos, con un perfil para el agente principal y otro de sólo lectura para el de seguridad. |
+| `turn.rs`, `routines.rs` | Armado de un turno del agente (modelo del chat, chat ocupado) y rutinas por horario o evento. |
 | `chats.rs` | Persistencia del chat principal (`chat.json`). |
 | `repos.rs`, `gh.rs`, `jobs.rs` | Repos locales, CLI de GitHub y operaciones largas (clone, pull, login) con progreso. |
 | `files.rs` | Búsqueda de archivos en paralelo con el crate `ignore`. |
 | `power.rs` | Apagado con `sudo -S -k poweroff`. |
+| `security/` | Escaneo de seguridad: `scan/` (fase 1, relevamiento mecánico), `review.rs` (fase 2) y `analyst.rs` (el agente de seguridad, reutilizable, con su política de sólo lectura). |
 | `cmd.rs` | Helpers para correr procesos. |
 
 ### Cliente
@@ -41,7 +44,7 @@ client (Tauri 2 + SvelteKit)  ──HTTP + SSE sobre Tailscale──▶  worker 
 | `client/src/lib/store.svelte.ts` | Estado global: conexión, repos, operaciones en curso, avisos. |
 | `client/src/lib/chat.svelte.ts` | Estado del chat: historial, respuesta en vivo, contexto. |
 | `client/src/lib/routines.ts` | Presets de horario ↔ cron y descripciones de disparadores para mostrar. |
-| `client/src/lib/*.svelte` | Vistas (repos, GitHub, archivos, chat, rutinas, ajustes) y componentes. |
+| `client/src/lib/*.svelte` | Vistas (repos, GitHub, archivos, chat, rutinas, seguridad, ajustes) y componentes. |
 | `client/src/app.css` | Tema (tokens de color) y estilos base. |
 
 ## Flujo de una respuesta del agente

@@ -71,6 +71,19 @@ pub fn screen(command: &str) -> Screening {
     for seg in &segments {
         check_segment(seg, &mut out);
     }
+    match_patterns(command, &segments, &mut out);
+    out
+}
+
+/// Sólo las palabras clave y rutas sensibles, sin mirar qué programas corren
+/// (para quien ya revisa los programas con su propia lista).
+pub fn sensitive_patterns(command: &str) -> Screening {
+    let mut out = Screening::default();
+    match_patterns(command, &split(command), &mut out);
+    out
+}
+
+fn match_patterns(command: &str, segments: &[Segment], out: &mut Screening) {
     let unquoted: String =
         segments.iter().flat_map(|s| s.words.iter().map(|w| w.text.as_str())).collect::<Vec<_>>().join(" ");
     for (re, severity, reason) in PATTERNS.iter() {
@@ -78,7 +91,6 @@ pub fn screen(command: &str) -> Screening {
             out.add(*severity, *reason);
         }
     }
-    out
 }
 
 // ---------------------------------------------------------------- lexer
@@ -367,7 +379,38 @@ fn system_bin(path: &str) -> bool {
         .any(|d| path.strip_prefix(d).is_some_and(|rest| !rest.contains('/')))
 }
 
-fn check_segment(seg: &Segment, out: &mut Screening) {
+/// Un comando simple ya resuelto: el programa real (salteando asignaciones y
+/// envoltorios) y sus argumentos sin comillas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimpleCommand {
+    /// Nombre del programa (sin ruta).
+    pub name: String,
+    /// Tal como se escribió (puede tener ruta).
+    pub raw: String,
+    pub args: Vec<String>,
+    /// El programa sale de una variable o expansión.
+    pub dynamic: bool,
+}
+
+/// Los comandos simples que ejecutaría `command` (incluidos los de `$(…)`,
+/// subshells y tuberías).
+pub fn simple_commands(command: &str) -> Vec<SimpleCommand> {
+    let mut ignored = Screening::default();
+    split(command)
+        .iter()
+        .filter_map(|seg| resolve(seg, &mut ignored))
+        .map(|(prog, rest)| SimpleCommand {
+            name: basename(&prog.text).to_string(),
+            raw: prog.text.clone(),
+            args: rest.iter().map(|w| w.text.clone()).collect(),
+            dynamic: prog.dynamic,
+        })
+        .collect()
+}
+
+/// Programa real de un comando simple y sus argumentos. Anota en `out` los
+/// motivos que salen de las asignaciones y los envoltorios.
+fn resolve<'a>(seg: &'a Segment, out: &mut Screening) -> Option<(&'a Word, Vec<&'a Word>)> {
     let mut words = seg.words.iter();
     // Asignaciones (`FOO=bar cmd`) y palabras de control.
     let mut prog = None;
@@ -387,12 +430,12 @@ fn check_segment(seg: &Segment, out: &mut Screening) {
         }
         // `for x in …`, `case x in`: la cabecera no ejecuta nada.
         if matches!(w.text.as_str(), "for" | "case" | "select" | "function") {
-            return;
+            return None;
         }
         prog = Some(w);
         break;
     }
-    let Some(mut prog) = prog else { return };
+    let mut prog = prog?;
     let mut rest: Vec<&Word> = words.collect();
 
     // Envoltorios: el programa real viene después.
@@ -427,12 +470,16 @@ fn check_segment(seg: &Segment, out: &mut Screening) {
             break;
         }
         if i >= rest.len() {
-            return; // `xargs` / `env` solos: no ejecutan nada peligroso
+            return None; // `xargs` / `env` solos: no ejecutan nada peligroso
         }
         prog = rest[i];
         rest = rest[i + 1..].to_vec();
     }
+    Some((prog, rest))
+}
 
+fn check_segment(seg: &Segment, out: &mut Screening) {
+    let Some((prog, rest)) = resolve(seg, out) else { return };
     if prog.dynamic {
         out.add(Severity::Review, "el programa sale de una variable o expansión");
         return;

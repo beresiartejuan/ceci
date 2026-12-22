@@ -106,6 +106,18 @@ pub async fn run(
     cancel: impl Future<Output = ()>,
     sandbox: &SandboxSettings,
 ) -> CommandResult {
+    run_as(command, cwd, timeout, cancel, sandbox, crate::sandbox::Profile::Agent).await
+}
+
+/// Como [`run`], con un perfil de aislamiento.
+pub async fn run_as(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    cancel: impl Future<Output = ()>,
+    sandbox: &SandboxSettings,
+    profile: crate::sandbox::Profile,
+) -> CommandResult {
     let start = Instant::now();
     let failed = |msg: String| CommandResult {
         exit_code: None,
@@ -115,7 +127,7 @@ pub async fn run(
         cancelled: false,
         duration_ms: start.elapsed().as_millis() as u64,
     };
-    let argv = match crate::sandbox::argv(sandbox, command, cwd) {
+    let argv = match crate::sandbox::argv_for(sandbox, profile, command, cwd) {
         Ok(a) => a,
         Err(e) => return failed(format!("{e:#}")),
     };

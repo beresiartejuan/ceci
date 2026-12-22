@@ -416,6 +416,41 @@ async fn app_opened(state: State<'_, AppState>) -> CmdResult<AppOpened> {
     state.post("/app/opened", &serde_json::json!({})).await
 }
 
+// ---------------------------------------------------------------- seguridad
+
+#[tauri::command]
+async fn list_security_scans(state: State<'_, AppState>) -> CmdResult<Vec<SecurityScanSummary>> {
+    state.get("/security/scans").await
+}
+
+/// Lanza un escaneo (sólo desde la app, a mano). Vuelve enseguida: el
+/// progreso llega por `securityScanChanged`.
+#[tauri::command]
+async fn start_security_scan(state: State<'_, AppState>, analyze: bool) -> CmdResult<SecurityScan> {
+    state.post("/security/scans", &StartScan { analyze }).await
+}
+
+#[tauri::command]
+async fn get_security_scan(state: State<'_, AppState>, id: String) -> CmdResult<SecurityScan> {
+    state.get(&format!("/security/scans/{id}")).await
+}
+
+#[tauri::command]
+async fn delete_security_scan(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.send(state.http.delete(state.url(&format!("/security/scans/{id}"))?)).await
+}
+
+#[tauri::command]
+async fn cancel_security_scan(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.post(&format!("/security/scans/{id}/cancel"), &serde_json::json!({})).await
+}
+
+/// Vuelve a correr sólo la fase 2 (análisis) sobre un escaneo terminado.
+#[tauri::command]
+async fn analyze_security_scan(state: State<'_, AppState>, id: String) -> CmdResult<SecurityScan> {
+    state.post(&format!("/security/scans/{id}/analyze"), &serde_json::json!({})).await
+}
+
 #[tauri::command]
 async fn list_jobs(state: State<'_, AppState>) -> CmdResult<Vec<Job>> {
     state.get("/jobs").await
@@ -570,6 +605,12 @@ pub fn run() {
             run_routine,
             preview_routine,
             app_opened,
+            list_security_scans,
+            start_security_scan,
+            get_security_scan,
+            delete_security_scan,
+            cancel_security_scan,
+            analyze_security_scan,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la aplicación");

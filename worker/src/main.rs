@@ -4,6 +4,7 @@
 //! - `state`: estado compartido y errores de la API.
 //! - `agent`, `turn`, `ai`, `context`, `memory`, `screen`, `decisions`, `exec`, `sandbox`: el agente de IA.
 //! - `routines`: tareas del agente por horario o por evento.
+//! - `security`: escaneos de seguridad (relevamiento + agente de seguridad).
 //! - `repos`, `gh`, `jobs`, `files`, `power`, `cmd`: operaciones sobre la máquina.
 
 mod agent;
@@ -24,6 +25,7 @@ mod routes;
 mod routines;
 mod sandbox;
 mod screen;
+mod security;
 mod state;
 mod turn;
 
@@ -88,6 +90,7 @@ async fn main() -> anyhow::Result<()> {
         chat_busy: Default::default(),
         memory: Default::default(),
         powering_off: Default::default(),
+        security: security::Security::init(),
     };
     routines::spawn_scheduler(state.clone());
     let app = routes::router(state);

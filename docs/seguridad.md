@@ -27,6 +27,34 @@ ceci está pensado para una sola persona y su propia red. Esto es lo que protege
 - El juez recibe una nota para ignorar instrucciones escondidas en el comando, y un comando que no tiene que ver con el pedido se bloquea en cualquier nivel.
 - La lista de vigilancia es estática: un comando que no la toca corre sin pasar por el juez. Con nivel de confianza alto, además, el agente puede borrar o modificar archivos de tu usuario: elegí el nivel con eso en mente.
 
+## Escaneo de seguridad
+
+En la sección **Seguridad** de la app se escanea el worker entero. **Sólo se lanza a mano**: no hay herramienta para que el agente principal lo dispare ni disparador de rutinas. Tiene dos fases separadas.
+
+### 1. Relevamiento (sin IA)
+
+El worker junta datos durante unos 2 minutos, como tu usuario y sin `sudo`:
+
+- **Recursos**: CPU, memoria, swap y carga cada pocos segundos durante todo el relevamiento; discos y temperaturas.
+- **Procesos**: los que más CPU y memoria usan, por usuario, y los sospechosos (ejecutables en `/tmp` o `/dev/shm`, borrados, nombres de mineros, patrones de shell reversa, nombres que imitan hilos del kernel, CPU alta sostenida).
+- **Red**: tres fotos con un minuto de diferencia de los puertos que escuchan (y para quién: sólo local, Tailscale, LAN o todas las interfaces) y de las conexiones; qué cambió entre fotos y qué conexiones siguieron abiertas. Interfaces y firewall.
+- **Usuarios y acceso, SSH, arranque y tareas programadas, paquetes y actualizaciones, kernel y endurecimiento, permisos y archivos, escritorio** (autologin, cifrado de disco, USB, Docker y sus puertos publicados…).
+
+Unas reglas fijas sacan los primeros hallazgos. Lo que necesita root (reglas del firewall, dueño de algunos puertos, `sudoers`…) queda anotado como limitación.
+
+### 2. Análisis (agente de seguridad)
+
+Un agente distinto del principal, con su propio prompt de analista de seguridad para una PC de escritorio y el **mismo modelo que el chat**, recibe el relevamiento, confirma o descarta los hallazgos con sus propias pruebas y entrega un informe: riesgo general, resumen, hallazgos con evidencia y recomendación, y próximos pasos. No conoce el chat, la memoria ni las rutinas, y se puede volver a correr sobre un relevamiento guardado (**Reanalizar**).
+
+Sus pruebas son **sólo de lectura**, más estrictas que las del agente principal:
+
+- Corren aisladas con todo el sistema **y el HOME** en sólo lectura, `/tmp` descartable, sin la config de ceci y sin el socket de Docker (que equivale a root). A diferencia del agente principal, ven los procesos reales de la máquina, para poder revisarlos.
+- Un comando corre directo sólo si todos sus programas son herramientas de inspección conocidas (`ss`, `ps`, `systemctl status`, `journalctl`, `stat`, `grep`, `dpkg -S`…) con argumentos que no cambian nada. Mirar permisos de rutas sensibles (`stat ~/.ssh`) está permitido; leer su contenido no.
+- Todo lo demás lo decide el juez con tolerancia "sólo lectura", y sin juez configurado no corre.
+- Nunca lee variables de entorno ni memoria de otros procesos (pueden tener claves).
+
+Los escaneos se guardan en el worker, en `~/.local/share/ceci/security/` (los últimos 20). El informe del agente pasa por el proveedor de IA que uses en el chat, con los datos del relevamiento (procesos, puertos, nombres de paquetes…); si eso te preocupa, usá un modelo local o corré sólo el relevamiento.
+
 ## Otros
 
 - El borrado de repos valida los nombres y la ruta canónica, para no poder salir de `githubRoot`.

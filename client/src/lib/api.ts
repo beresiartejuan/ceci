@@ -12,6 +12,8 @@ import type {
   RoutineInput,
   RoutinePreview,
   RoutineTrigger,
+  SecurityScan,
+  SecurityScanSummary,
   ContextInfo,
   MemoryHit,
   MemoryItem,
@@ -83,4 +85,11 @@ export const api = {
   runRoutine: (id: string) => invoke<void>("run_routine", { id }),
   previewRoutine: (trigger: RoutineTrigger) => invoke<RoutinePreview>("preview_routine", { trigger }),
   appOpened: () => invoke<AppOpened>("app_opened"),
+
+  listSecurityScans: () => invoke<SecurityScanSummary[]>("list_security_scans"),
+  startSecurityScan: (analyze: boolean) => invoke<SecurityScan>("start_security_scan", { analyze }),
+  getSecurityScan: (id: string) => invoke<SecurityScan>("get_security_scan", { id }),
+  deleteSecurityScan: (id: string) => invoke<void>("delete_security_scan", { id }),
+  cancelSecurityScan: (id: string) => invoke<void>("cancel_security_scan", { id }),
+  analyzeSecurityScan: (id: string) => invoke<SecurityScan>("analyze_security_scan", { id }),
 };

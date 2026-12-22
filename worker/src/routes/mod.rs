@@ -7,6 +7,7 @@ mod files;
 pub mod memory;
 mod repos;
 mod routines;
+mod security;
 mod system;
 
 use axum::Router;
@@ -23,5 +24,6 @@ pub fn router(state: AppState) -> Router {
         .merge(chat::router())
         .merge(memory::router())
         .merge(routines::router())
+        .merge(security::router())
         .with_state(state)
 }

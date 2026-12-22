@@ -182,6 +182,11 @@ pub enum WorkerEvent {
         ok: bool,
         error: Option<String>,
     },
+    /// Cambió un escaneo de seguridad (progreso, fase, resultado): volver a pedirlo.
+    SecurityScanChanged {
+        id: String,
+        status: ScanStatus,
+    },
 }
 
 // ---------------------------------------------------------------- búsqueda de archivos
@@ -983,6 +988,381 @@ pub struct AppOpened {
     pub first_of_day: bool,
     /// Rutinas que se dispararon.
     pub routines: usize,
+}
+
+// ---------------------------------------------------------------- seguridad
+//
+// Un escaneo de seguridad tiene dos fases separadas:
+// 1. **Relevamiento** (mecánico, sin IA): el worker junta datos de la máquina
+//    (recursos, procesos, red tres veces con un minuto de diferencia, usuarios,
+//    persistencia, paquetes, kernel, permisos…) y saca hallazgos con reglas fijas.
+// 2. **Análisis**: el agente de seguridad (distinto del agente principal)
+//    interpreta el relevamiento, hace pruebas de sólo lectura y entrega su informe.
+// Sólo se lanza a mano desde la app: ni el agente principal ni las rutinas pueden.
+
+/// Gravedad de un hallazgo (de menor a mayor).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SecuritySeverity {
+    /// Dato útil, no es un problema.
+    #[default]
+    Info,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl SecuritySeverity {
+    pub const ALL: [SecuritySeverity; 5] = [Self::Info, Self::Low, Self::Medium, Self::High, Self::Critical];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Info => "informativo",
+            Self::Low => "bajo",
+            Self::Medium => "medio",
+            Self::High => "alto",
+            Self::Critical => "crítico",
+        }
+    }
+}
+
+/// Un problema (o dato relevante) encontrado en la máquina.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityFinding {
+    /// Clave estable (`ssh-password-auth`, `listen-all-11434`…) para comparar escaneos.
+    pub id: String,
+    pub severity: SecuritySeverity,
+    /// Área: `red`, `procesos`, `recursos`, `usuarios`, `ssh`, `persistencia`,
+    /// `paquetes`, `kernel`, `archivos`, `escritorio`, `sistema`.
+    pub category: String,
+    pub title: String,
+    /// Qué pasa y por qué importa en esta máquina.
+    pub detail: String,
+    /// Dato concreto que lo muestra (salida recortada, ruta, puerto…).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+    /// Qué hacer, con el comando si aplica.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScanStatus {
+    /// Fase 1: relevamiento mecánico.
+    #[default]
+    Collecting,
+    /// Fase 2: el agente de seguridad está analizando.
+    Analyzing,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl ScanStatus {
+    pub fn is_running(self) -> bool {
+        matches!(self, Self::Collecting | Self::Analyzing)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StepState {
+    #[default]
+    Pending,
+    Running,
+    Done,
+    /// No se pudo hacer (falta un programa, permisos…): ver `note`.
+    Skipped,
+    Failed,
+}
+
+/// Paso del relevamiento, para mostrar el progreso.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanStep {
+    /// Clave estable: `system`, `resources`, `processes`, `network-1`…
+    pub key: String,
+    pub label: String,
+    pub state: StepState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Una medición de recursos (cada pocos segundos durante el relevamiento).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceSample {
+    /// Milisegundos Unix.
+    pub at: u64,
+    /// Uso de CPU de toda la máquina, 0–100.
+    pub cpu_percent: f32,
+    pub mem_used_mb: u64,
+    pub swap_used_mb: u64,
+    pub load1: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskUsage {
+    pub mount: String,
+    pub device: String,
+    pub fs: String,
+    pub size_mb: u64,
+    pub used_mb: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Temperature {
+    pub label: String,
+    pub celsius: f32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceReport {
+    pub cpus: u32,
+    pub memory_total_mb: u64,
+    pub swap_total_mb: u64,
+    pub samples: Vec<ResourceSample>,
+    pub cpu_avg: f32,
+    pub cpu_max: f32,
+    pub mem_avg_mb: u64,
+    pub mem_max_mb: u64,
+    /// Carga promedio a 1, 5 y 15 minutos (al terminar).
+    pub load: [f32; 3],
+    pub uptime_secs: u64,
+    pub disks: Vec<DiskUsage>,
+    pub temperatures: Vec<Temperature>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub user: String,
+    /// Nombre corto del proceso (`comm`).
+    pub name: String,
+    /// Línea de comando (recortada).
+    pub command: String,
+    /// Ejecutable real, si se puede leer (los de otros usuarios no).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
+    /// CPU medida durante el relevamiento, en % de UN núcleo.
+    pub cpu_percent: f32,
+    pub mem_mb: u64,
+    /// Segundos Unix en que arrancó.
+    pub started_at: u64,
+    /// Motivos por los que llama la atención (vacío si nada).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessReport {
+    pub total: u32,
+    /// Procesos por usuario (`usuario`, cantidad), de más a menos.
+    pub by_user: Vec<(String, u32)>,
+    pub top_cpu: Vec<ProcessInfo>,
+    pub top_memory: Vec<ProcessInfo>,
+    /// Procesos con alguna marca (`flags`).
+    pub suspicious: Vec<ProcessInfo>,
+}
+
+/// Alcance de una dirección local donde algo escucha.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NetScope {
+    /// Sólo la misma máquina (127.0.0.0/8, ::1).
+    Loopback,
+    /// Sólo la red de Tailscale.
+    Tailscale,
+    /// Una IP de la red local.
+    Lan,
+    /// Todas las interfaces (0.0.0.0, ::, *).
+    All,
+    /// Una IP pública.
+    Public,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetSocket {
+    /// `tcp` o `udp`.
+    pub proto: String,
+    pub local_addr: String,
+    pub local_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_port: Option<u16>,
+    pub state: String,
+    pub scope: NetScope,
+    /// Proceso dueño (sólo visible para los del mismo usuario).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
+/// Una foto de la red.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkSnapshot {
+    /// Milisegundos Unix.
+    pub at: u64,
+    pub listening: Vec<NetSocket>,
+    /// Conexiones establecidas (TCP) y UDP con destino.
+    pub connections: Vec<NetSocket>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetInterface {
+    pub name: String,
+    pub state: String,
+    pub addresses: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkReport {
+    pub interfaces: Vec<NetInterface>,
+    /// Tres fotos con un minuto de diferencia.
+    pub snapshots: Vec<NetworkSnapshot>,
+    /// Diferencias entre fotos, legibles ("nuevo puerto 8080/tcp (python3)"…).
+    pub changes: Vec<String>,
+    /// Destinos remotos únicos vistos en las fotos (`ip:puerto proceso`).
+    pub remote_peers: Vec<String>,
+    /// Estado del firewall, o por qué no se pudo leer.
+    pub firewall: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CheckStatus {
+    /// Bien.
+    Ok,
+    /// Conviene revisarlo.
+    Warn,
+    /// Mal.
+    Bad,
+    /// Sólo un dato.
+    #[default]
+    Info,
+}
+
+/// Un dato o control del relevamiento.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanCheck {
+    pub label: String,
+    pub value: String,
+    pub status: CheckStatus,
+}
+
+/// Grupo de datos del relevamiento (Sistema, Usuarios y acceso, SSH…).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanSection {
+    pub key: String,
+    pub title: String,
+    pub checks: Vec<ScanCheck>,
+}
+
+/// Resultado de la fase 1.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResourceReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processes: Option<ProcessReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkReport>,
+    pub sections: Vec<ScanSection>,
+    /// Hallazgos de las reglas fijas.
+    pub findings: Vec<SecurityFinding>,
+}
+
+/// Informe del agente de seguridad (fase 2 o cualquier otra tarea suya).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityReport {
+    /// Riesgo general de la máquina.
+    pub risk: SecuritySeverity,
+    /// Resumen en markdown.
+    pub summary: String,
+    pub findings: Vec<SecurityFinding>,
+    /// Próximos pasos, en orden de prioridad.
+    pub actions: Vec<String>,
+}
+
+/// Fase 2: lo que hizo y concluyó el agente de seguridad.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityAnalysis {
+    pub provider_id: String,
+    pub model: String,
+    /// Milisegundos Unix.
+    pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    /// Pruebas que pidió el agente, con su decisión y resultado.
+    pub checks: Vec<ToolCallRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<SecurityReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Un escaneo completo (`GET /api/security/scans/{id}`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityScan {
+    pub id: String,
+    /// Milisegundos Unix.
+    pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    pub status: ScanStatus,
+    pub steps: Vec<ScanStep>,
+    pub data: ScanData,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<SecurityAnalysis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Escaneo en la lista (`GET /api/security/scans`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityScanSummary {
+    pub id: String,
+    pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    pub status: ScanStatus,
+    /// Riesgo general según el agente (si llegó a analizar).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<SecuritySeverity>,
+    /// Hallazgos por gravedad, en el orden de [`SecuritySeverity::ALL`]
+    /// (los del agente si analizó; si no, los de las reglas).
+    pub counts: [u32; 5],
+}
+
+/// Pedido de `POST /api/security/scans`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartScan {
+    /// Correr también la fase 2 (por defecto sí).
+    #[serde(default = "yes")]
+    pub analyze: bool,
 }
 
 // ---------------------------------------------------------------- errores

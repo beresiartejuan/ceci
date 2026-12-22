@@ -132,6 +132,59 @@ pub async fn complete(
     Ok(text.to_string())
 }
 
+/// Un paso sin streaming con herramientas: texto de la respuesta (puede
+/// estar vacío) y las herramientas que pidió el modelo.
+pub async fn complete_with_tools(
+    http: &reqwest::Client,
+    provider: &ProviderConfig,
+    model: &str,
+    messages: &[Value],
+    tools: &Value,
+    temperature: f32,
+) -> Result<(String, Vec<ToolCallRecord>)> {
+    let body = json!({
+        "model": model,
+        "messages": messages,
+        "stream": false,
+        "temperature": temperature,
+        "tools": tools,
+    });
+    let res = request(http, reqwest::Method::POST, provider, "chat/completions")
+        .json(&body)
+        .timeout(Duration::from_secs(600))
+        .send()
+        .await
+        .map_err(|e| describe(e, provider))?;
+    let body: Value = check(res).await?.json().await?;
+    parse_tool_step(&body)
+}
+
+fn parse_tool_step(body: &Value) -> Result<(String, Vec<ToolCallRecord>)> {
+    let message = body
+        .pointer("/choices/0/message")
+        .ok_or_else(|| anyhow!("respuesta sin mensaje: {}", body.to_string().chars().take(300).collect::<String>()))?;
+    let content = message.get("content").and_then(Value::as_str).unwrap_or_default();
+    let content = match content.find("</think>") {
+        Some(end) => &content[end + "</think>".len()..],
+        None => content,
+    };
+    let mut acc = ToolCallAccumulator::default();
+    for (i, call) in message.get("tool_calls").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let arguments = match call.pointer("/function/arguments") {
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+            None => String::new(),
+        };
+        acc.push(
+            i,
+            call.get("id").and_then(Value::as_str).map(str::to_string),
+            call.pointer("/function/name").and_then(Value::as_str).map(str::to_string),
+            &arguments,
+        );
+    }
+    Ok((content.trim().to_string(), acc.finish()))
+}
+
 /// Embeddings vía `POST {baseUrl}/embeddings` (formato OpenAI; Ollama lo sirve en `/v1`).
 pub async fn embed(
     http: &reqwest::Client,
@@ -517,6 +570,26 @@ impl SseParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_a_tool_step_without_streaming() {
+        let body = json!({ "choices": [{ "message": {
+            "content": "<think>hmm</think> Reviso los puertos.",
+            "tool_calls": [
+                { "id": "a1", "type": "function", "function": { "name": "run_check", "arguments": "{\"command\":\"ss -tln\"}" } },
+                { "type": "function", "function": { "name": "submit_report", "arguments": { "risk": "low" } } }
+            ]
+        }}]});
+        let (text, calls) = parse_tool_step(&body).unwrap();
+        assert_eq!(text, "Reviso los puertos.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "a1");
+        assert_eq!(calls[0].arguments, r#"{"command":"ss -tln"}"#);
+        assert_eq!(calls[1].name, "submit_report");
+        assert!(calls[1].arguments.contains("low"));
+        let (text, calls) = parse_tool_step(&json!({ "choices": [{ "message": { "content": null } }] })).unwrap();
+        assert!(text.is_empty() && calls.is_empty());
+    }
 
     #[test]
     fn parses_split_chunks_reasoning_and_done() {

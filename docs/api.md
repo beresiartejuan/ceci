@@ -78,6 +78,19 @@ Eventos del stream del chat (`type`): `context`, `compacting`, `compacted`, `rec
 
 `trigger` (`type`): `{type: "schedule", cron}` (5 campos, hora local del worker), `{type: "once", at}` (segundos Unix) o `{type: "event", event}` con `workerStarted`, `appOpened`, `firstOpenOfDay` o `powerOff`. Ver [Rutinas y eventos](agente.md#rutinas-y-eventos).
 
+## Seguridad
+
+| Método | Ruta | |
+|---|---|---|
+| GET | `/api/security/scans` | escaneos guardados, del más nuevo al más viejo (`{id, startedAt, finishedAt, status, risk, counts}`) |
+| POST | `/api/security/scans` | `{analyze}` (por defecto `true`) → escaneo nuevo, corre en segundo plano; 409 si ya hay uno; 400 si `analyze` y no hay modelo |
+| GET | `/api/security/scans/{id}` | escaneo completo: pasos, relevamiento (`data`) y análisis del agente (`analysis`) |
+| DELETE | `/api/security/scans/{id}` | borrar (204) |
+| POST | `/api/security/scans/{id}/cancel` | cancelar el que está corriendo (204) |
+| POST | `/api/security/scans/{id}/analyze` | repetir sólo la fase 2 sobre un escaneo terminado |
+
+`status`: `collecting` (fase 1), `analyzing` (fase 2), `done`, `failed` o `cancelled`. Los tiempos de esta sección van en milisegundos Unix. Cada cambio de progreso emite `securityScanChanged {id, status}` en `/api/events`. Ver [Escaneo de seguridad](seguridad.md#escaneo-de-seguridad).
+
 ## IA: memoria
 
 | Método | Ruta | |

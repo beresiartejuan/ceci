@@ -71,8 +71,27 @@ fn cpu_quota(percent_of_all: u8, cpus: u32) -> u32 {
     (u32::from(percent_of_all.clamp(1, 100)) * cpus).max(1)
 }
 
+/// Cómo se aísla un comando.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Profile {
+    /// El agente principal: HOME con escritura y procesos propios.
+    #[default]
+    Agent,
+    /// El agente de seguridad: TODO en sólo lectura (también el HOME), pero
+    /// viendo los procesos reales de la máquina (sin PID namespace propio)
+    /// para poder revisarlos, y sin acceso al socket de Docker (que equivale
+    /// a root).
+    Inspect,
+}
+
 /// Programa y argumentos para correr `bash -c command` con la config dada.
+#[cfg(test)]
 pub fn argv(settings: &SandboxSettings, command: &str, cwd: &Path) -> Result<Vec<OsString>> {
+    argv_for(settings, Profile::Agent, command, cwd)
+}
+
+/// Como [`argv`], con un perfil de aislamiento.
+pub fn argv_for(settings: &SandboxSettings, profile: Profile, command: &str, cwd: &Path) -> Result<Vec<OsString>> {
     let mut argv: Vec<OsString> = Vec::new();
     if settings.limits {
         let systemd_run = systemd_run_path().ok_or_else(|| {
@@ -108,26 +127,36 @@ pub fn argv(settings: &SandboxSettings, command: &str, cwd: &Path) -> Result<Vec
             )
         })?;
         argv.push(bwrap.into());
-        argv.extend(bwrap_args(settings, cwd)?);
+        argv.extend(bwrap_args(settings, profile, cwd)?);
         argv.push("--".into());
     }
     argv.extend(["bash".into(), "-c".into(), command.into()]);
     Ok(argv)
 }
 
-fn bwrap_args(settings: &SandboxSettings, cwd: &Path) -> Result<Vec<OsString>> {
+fn bwrap_args(settings: &SandboxSettings, profile: Profile, cwd: &Path) -> Result<Vec<OsString>> {
     let home = dirs::home_dir().ok_or_else(|| anyhow!("no se encontró el HOME del worker"))?;
     let mut a: Vec<OsString> = Vec::new();
     let mut push = |items: &[&dyn AsRef<std::ffi::OsStr>]| a.extend(items.iter().map(|i| i.as_ref().to_os_string()));
     // Todo el sistema visible pero de sólo lectura; dispositivos, /proc y /tmp propios.
     push(&[&"--ro-bind", &"/", &"/"]);
-    push(&[&"--dev", &"/dev", &"--tmpfs", &"/dev/shm", &"--proc", &"/proc", &"--tmpfs", &"/tmp"]);
-    // Con escritura: el HOME y las carpetas extra que existan.
-    push(&[&"--bind", &home, &home]);
-    for w in &settings.writable {
-        let p = Path::new(w);
-        if p.is_dir() {
-            push(&[&"--bind", &p, &p]);
+    if profile == Profile::Inspect {
+        // El /proc real (viene con el `/` de arriba) para ver todos los procesos.
+        push(&[&"--dev", &"/dev", &"--tmpfs", &"/dev/shm", &"--tmpfs", &"/tmp"]);
+        for sock in ["/run/docker.sock", "/run/podman/podman.sock"] {
+            if Path::new(sock).exists() {
+                push(&[&"--ro-bind", &"/dev/null", &sock]);
+            }
+        }
+    } else {
+        push(&[&"--dev", &"/dev", &"--tmpfs", &"/dev/shm", &"--proc", &"/proc", &"--tmpfs", &"/tmp"]);
+        // Con escritura: el HOME y las carpetas extra que existan.
+        push(&[&"--bind", &home, &home]);
+        for w in &settings.writable {
+            let p = Path::new(w);
+            if p.is_dir() {
+                push(&[&"--bind", &p, &p]);
+            }
         }
     }
     // DNS propio: se monta encima del resolv.conf real (si es un symlink, sobre su destino).
@@ -142,7 +171,10 @@ fn bwrap_args(settings: &SandboxSettings, cwd: &Path) -> Result<Vec<OsString>> {
             push(&[&"--tmpfs", &hidden]);
         }
     }
-    push(&[&"--unshare-pid", &"--unshare-ipc", &"--die-with-parent", &"--new-session", &"--chdir", &cwd]);
+    if profile == Profile::Agent {
+        push(&[&"--unshare-pid"]);
+    }
+    push(&[&"--unshare-ipc", &"--die-with-parent", &"--new-session", &"--chdir", &cwd]);
     Ok(a)
 }
 
@@ -316,6 +348,19 @@ mod tests {
         assert!(joined.contains("--ro-bind / /"));
         assert!(joined.contains("--unshare-pid"));
         assert!(args.ends_with(&["--".into(), "bash".into(), "-c".into(), "ls".into()]));
+    }
+
+    #[test]
+    fn inspect_profile_is_read_only_and_sees_real_processes() {
+        let Some(_) = bwrap_path() else { return };
+        let home = dirs::home_dir().unwrap();
+        let argv = argv_for(&settings(true, false), Profile::Inspect, "ps", &home).unwrap();
+        let joined = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        assert!(joined.contains("--ro-bind / /"));
+        assert!(!joined.contains(&format!("--bind {}", home.display())), "el HOME no tiene escritura");
+        assert!(!joined.contains("--unshare-pid"));
+        assert!(!joined.contains("--proc /proc"));
+        assert!(joined.contains("--tmpfs /tmp"));
     }
 
     #[test]
