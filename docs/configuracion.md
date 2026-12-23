@@ -30,6 +30,20 @@ Casi todo se cambia desde la app, en **Ajustes**, y el worker lo guarda en `work
 
 Se cambia en **Ajustes → Aislamiento y límites** (`PUT /api/ai/sandbox`).
 
+### Telegram (`telegram`)
+
+| Campo | Por defecto | |
+|---|---|---|
+| `enabled` | `false` | Escuchar y responder (se activa solo al guardar el token) |
+| `allowTools` | `true` | Ejecutar comandos desde Telegram (con el juez) |
+| `idleNudge` | `true` | Avisar si el servidor está sin actividad |
+| `idleMinutes` | `60` | Minutos sin actividad antes de avisar (10–1440) |
+| `quietFrom`, `quietTo` | `23`, `8` | Horario sin avisos (hora local; iguales = sin silencio) |
+| `botToken`, `botUsername` | — | El bot (se cargan desde la app) |
+| `chatId`, `pairedName` | — | La cuenta vinculada |
+
+Se cambia en **Ajustes → Telegram**. Las claves de búsqueda web van en `ai.webKeys` (**Ajustes → Búsqueda web**).
+
 ## Datos
 
 En `~/.local/share/ceci/` del worker (o `$CECI_DATA_DIR`):
@@ -38,7 +52,12 @@ En `~/.local/share/ceci/` del worker (o `$CECI_DATA_DIR`):
 |---|---|
 | `chat.json` | Historial completo del agente, con los resúmenes de compactación. |
 | `memory.json` | Recuerdos con sus embeddings. |
-| `routines.json` | Rutinas del agente, con su última ejecución. |
+| `routines.json` | Rutinas del agente, con su última ejecución y el último booteo atendido. |
+| `telegram.json` | La conversación de Telegram (aparte del chat de la app). |
+| `tasks/` | Tareas en segundo plano (`tasks.json`) y el registro de cada una (`<id>.log`). |
+| `pi/` | Config y datos de pi cuando usa un proveedor de ceci. |
+| `skills/<nombre>.md` | Mini skills del agente (markdown con encabezado; se pueden editar a mano). |
+| `telegram-state.json` | Último mensaje de Telegram procesado y estado del aviso de inactividad. |
 
 ## Variables de entorno
 

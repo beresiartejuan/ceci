@@ -127,6 +127,9 @@ export type WorkerEvent =
   | { type: "chatChanged" }
   | { type: "routineStarted"; id: string; name: string }
   | { type: "routineFinished"; id: string; name: string; ok: boolean; error: string | null }
+  | { type: "telegramChanged" }
+  | { type: "skillsChanged" }
+  | { type: "tasksChanged"; id?: string | null }
   | { type: "securityScanChanged"; id: string; status: ScanStatus };
 
 // ---------------------------------------------------------------- IA
@@ -191,6 +194,12 @@ export interface AgentProfile {
   contextLimit: number;
   /** A partir de cuántos tokens se compacta el historial. */
   compactAt: number;
+  /**
+   * Modelo del agente, el mismo en todos los canales (chat de la app, Telegram,
+   * rutinas, agente de seguridad). Cambia al enviar desde el chat con otro modelo.
+   */
+  providerId?: string | null;
+  model?: string | null;
 }
 
 export interface ToolSettings {
@@ -207,6 +216,36 @@ export interface ToolSettings {
   timeoutSecs: number;
   /** Se guarda aparte con `PUT /api/ai/sandbox`; `PUT /api/ai/tools` lo ignora. */
   sandbox: SandboxSettings;
+  /** Búsqueda web: se guarda aparte con `PUT /api/ai/web`. */
+  web: WebSettings;
+  /** Tareas en segundo plano y pi: se guarda aparte con `PUT /api/tasks/settings`. */
+  tasks: TaskSettings;
+}
+
+/** Dónde busca el agente en internet. */
+export type WebSearchProvider = "duckDuckGo" | "brave" | "tavily";
+
+/** Herramientas `web_search` y `read_page` del agente principal. */
+export interface WebSettings {
+  enabled: boolean;
+  provider: WebSearchProvider;
+  /** Hay clave guardada para el proveedor elegido (la clave nunca viaja al cliente). */
+  hasKey: boolean;
+}
+
+/** `PUT /api/ai/web`. */
+export interface WebSettingsInput {
+  enabled: boolean;
+  provider: WebSearchProvider;
+  /** Sin el campo = no tocar la clave; `""` = borrarla. Es por proveedor. */
+  apiKey?: string;
+}
+
+/** Un resultado de `POST /api/ai/web/test`. */
+export interface WebSearchResult {
+  title: string;
+  url: string;
+  snippet: string;
 }
 
 /**
@@ -336,6 +375,8 @@ export interface ChatMessage {
   compaction?: CompactionInfo | null;
   /** Si está, este mensaje no lo escribió el usuario: es la tarea de una rutina. */
   routine?: RoutineRef | null;
+  /** Si está, este mensaje no lo escribió el usuario: es el aviso de una tarea en segundo plano que terminó. */
+  task?: TaskRef | null;
 }
 
 export interface CompactionInfo {
@@ -378,7 +419,13 @@ export interface ChatStreamPayload {
 // ---------------------------------------------------------------- rutinas
 
 /** Eventos de ceci que pueden disparar rutinas. */
-export type AppEvent = "workerStarted" | "appOpened" | "firstOpenOfDay" | "powerOff";
+export type AppEvent = "systemBoot" | "workerStarted" | "appOpened" | "firstOpenOfDay" | "powerOff";
+
+/**
+ * Por dónde habla el agente principal: el chat de la app o Telegram. Cada canal
+ * tiene su conversación, pero es el mismo agente. También es donde corre una rutina.
+ */
+export type Channel = "app" | "telegram";
 
 /** Cuándo corre una rutina. `cron` es de 5 campos en la hora local del worker; `at` en segundos Unix. */
 export type RoutineTrigger =
@@ -402,6 +449,7 @@ export interface Routine {
   task: string;
   trigger: RoutineTrigger;
   enabled: boolean;
+  channel: Channel;
   createdBy: RoutineOrigin;
   createdAt: number;
   /** Próxima ejecución (segundos Unix), si es por horario o una vez y está activa. */
@@ -414,6 +462,7 @@ export interface RoutineInput {
   task: string;
   trigger: RoutineTrigger;
   enabled: boolean;
+  channel: Channel;
 }
 
 /** Marca en el chat de un mensaje que disparó una rutina. */
@@ -433,6 +482,53 @@ export interface RoutinePreview {
 export interface AppOpened {
   firstOfDay: boolean;
   routines: number;
+}
+
+// ---------------------------------------------------------------- telegram
+//
+// Conexión opcional con un bot de Telegram para hablar con el agente principal
+// desde el teléfono. Su conversación es aparte del chat de la app.
+
+/** Ajustes de Telegram (`PUT /api/telegram/settings`). */
+export interface TelegramSettings {
+  /** Escuchar y responder mensajes. */
+  enabled: boolean;
+  /** Desde Telegram el agente puede ejecutar comandos (con el juez, como en la app). */
+  allowTools: boolean;
+  /** Avisar cuando el servidor lleva un rato sin hacer nada. */
+  idleNudge: boolean;
+  /** Minutos sin actividad antes de avisar (10 a 1440). */
+  idleMinutes: number;
+  /** Horario sin avisos (hora local del worker, 0 a 23; iguales = sin silencio). */
+  quietFrom: number;
+  quietTo: number;
+}
+
+/** Código pendiente para vincular la cuenta. */
+export interface TelegramPairing {
+  code: string;
+  /** `https://t.me/<bot>?start=<code>`. */
+  link: string;
+  /** Segundos Unix. */
+  expiresAt: number;
+}
+
+/** Estado de Telegram (`GET /api/telegram`). */
+export interface TelegramStatus {
+  settings: TelegramSettings;
+  hasToken: boolean;
+  botUsername?: string | null;
+  paired: boolean;
+  /** "Juan (@juan)". */
+  pairedName?: string | null;
+  /** El worker está recibiendo mensajes del bot ahora. */
+  connected: boolean;
+  error?: string | null;
+  pairing?: TelegramPairing | null;
+  /** Mensajes en la conversación de Telegram. */
+  messages: number;
+  /** Segundos Unix de la última actividad del servidor. */
+  lastActivityAt: number;
 }
 
 // ---------------------------------------------------------------- seguridad
@@ -628,3 +724,145 @@ export interface SecurityScanSummary {
   /** Hallazgos por gravedad: [info, low, medium, high, critical]. */
   counts: [number, number, number, number, number];
 }
+
+// ---------------------------------------------------------------- tareas en segundo plano
+//
+// El agente principal (o vos) puede dejar trabajo corriendo: delegarle una
+// tarea al agente de código pi o arrancar un proceso largo. Al lanzarse pasan
+// por la lista de vigilancia y el juez. Los tiempos están en segundos Unix.
+
+export type TaskKind = "pi" | "command";
+
+export type TaskState = "running" | "done" | "failed" | "cancelled" | "timedOut" | "interrupted";
+
+/** Quién lanzó la tarea. */
+export type TaskOrigin = "agent" | "user";
+
+export interface Task {
+  id: string;
+  kind: TaskKind;
+  title: string;
+  /** Pi: el pedido. Command: el comando. */
+  input: string;
+  cwd: string;
+  /** Canal donde se avisa al terminar. */
+  channel: Channel;
+  origin: TaskOrigin;
+  /** Pi: el modelo con el que corre. */
+  model?: string | null;
+  state: TaskState;
+  createdAt: number;
+  finishedAt?: number | null;
+  timeoutMinutes: number;
+  /** Cómo se decidió lanzarla (lista de vigilancia / juez). */
+  decision?: ToolDecision | null;
+  exitCode?: number | null;
+  /** Pi: su respuesta final. Command: las últimas líneas de la salida. */
+  summary?: string | null;
+  /** Si la carpeta es un repo de git: qué cambió. */
+  changes?: string | null;
+  error?: string | null;
+  /** Pi: herramientas que usó. */
+  steps: number;
+  costUsd?: number | null;
+  /** Tamaño del registro en bytes. */
+  logBytes: number;
+}
+
+/** `GET /api/tasks/{id}`. */
+export interface TaskDetail {
+  task: Task;
+  log: string;
+  /** El registro se recortó (se muestra sólo el final). */
+  truncated: boolean;
+}
+
+/** `POST /api/tasks`. */
+export interface TaskInput {
+  kind: TaskKind;
+  title: string;
+  input: string;
+  cwd: string;
+  timeoutMinutes?: number | null;
+}
+
+/** Marca en la conversación del aviso de una tarea terminada. */
+export interface TaskRef {
+  id: string;
+  title: string;
+  state: TaskState;
+}
+
+/** `PUT /api/tasks/settings` (viene en `AiSettings.tools.tasks`). */
+export interface TaskSettings {
+  /** El agente puede lanzar tareas en segundo plano. */
+  enabled: boolean;
+  /** Proveedor de ceci cuya clave usa pi (tiene que ser OpenRouter). null = config propia de pi. */
+  piProviderId?: string | null;
+  piModel?: string | null;
+  /** off, minimal, low, medium, high, xhigh. */
+  piThinking?: string | null;
+  maxRunning: number;
+  defaultTimeoutMinutes: number;
+  maxTimeoutMinutes: number;
+  /** Avisar por el canal de origen al terminar. */
+  notify: boolean;
+}
+
+export const DEFAULT_TASK_SETTINGS: TaskSettings = {
+  enabled: true,
+  piProviderId: null,
+  piModel: null,
+  piThinking: null,
+  maxRunning: 2,
+  defaultTimeoutMinutes: 60,
+  maxTimeoutMinutes: 240,
+  notify: true,
+};
+
+/** `GET /api/tasks/pi`. */
+export interface PiStatus {
+  installed: boolean;
+  path?: string | null;
+  version?: string | null;
+  node?: string | null;
+  /** Listo para correr con la configuración actual (o por qué no). */
+  ready: boolean;
+  problem?: string | null;
+}
+
+// ---------------------------------------------------------------- skills
+
+/** Quién escribió (o cambió por última vez) una skill. */
+export type SkillOrigin = "user" | "agent";
+
+/**
+ * Mini skill del agente: una convención corta en markdown (dónde guardar las
+ * notas, en qué formato, con qué buscar…). El agente ve el índice (nombre +
+ * cuándo usarla) y lee el contenido cuando le hace falta.
+ */
+export interface Skill {
+  /** kebab-case (`notas`, `agenda`…). */
+  name: string;
+  /** Cuándo usarla, en una oración. */
+  description: string;
+  /** La convención, en markdown. */
+  content: string;
+  enabled: boolean;
+  createdBy: SkillOrigin;
+  /** Segundos Unix. */
+  createdAt: number;
+  updatedAt: number;
+  updatedBy: SkillOrigin;
+}
+
+export interface SkillInput {
+  name: string;
+  description: string;
+  content: string;
+  enabled: boolean;
+}
+
+export const SKILL_NAME_MAX = 40;
+export const SKILL_DESCRIPTION_MAX = 300;
+export const SKILL_CONTENT_MAX = 6000;

@@ -17,7 +17,7 @@ client (Tauri 2 + SvelteKit)  ──HTTP + SSE sobre Tailscale──▶  worker 
 | Módulo | Responsabilidad |
 |---|---|
 | `main.rs` | Arranque: config, bind a la IP de Tailscale (con reintentos), cierre ordenado con SIGTERM. |
-| `routes/` | Handlers HTTP por área: `system`, `repos`, `files`, `ai`, `chat`, `memory`, `routines`, `security`. Cada módulo expone su `router()`. |
+| `routes/` | Handlers HTTP por área: `system`, `repos`, `files`, `ai`, `chat`, `memory`, `routines`, `security`, `telegram`. Cada módulo expone su `router()`. |
 | `state.rs` | `AppState` compartido, `AppError`/`ApiResult` y cambios atómicos de config. |
 | `config.rs` | `worker.json`: lectura, migraciones de versiones viejas y guardado atómico con permisos `600`. |
 | `agent.rs` | Bucle del agente: pasos, herramientas (y su evaluación), persistencia de cada paso. |
@@ -28,12 +28,19 @@ client (Tauri 2 + SvelteKit)  ──HTTP + SSE sobre Tailscale──▶  worker 
 | `decisions.rs` | Juez de comandos: Decisions API y política por nivel de confianza para lo marcado. |
 | `exec.rs` | Ejecución de comandos con timeout, cancelación por grupo de procesos y salida recortada. |
 | `sandbox.rs` | Aislamiento (bubblewrap) y límites (`systemd-run --scope`) de los comandos, con un perfil para el agente principal y otro de sólo lectura para el de seguridad. |
-| `turn.rs`, `routines.rs` | Armado de un turno del agente (modelo del chat, chat ocupado) y rutinas por horario o evento. |
+| `conversations.rs` | Las conversaciones del agente por canal (app, Telegram): una respuesta a la vez, cancelación, el modelo único del agente, `respond` (lo usan el chat, Telegram y las rutinas) y el resumen de los otros canales. |
+| `turn.rs` | Armado de un turno: herramientas, memoria, web, skills y mensaje de sistema según el canal. |
+| `delegate.rs`, `tasks/` | Tareas en segundo plano: lanzar (juez, caja de pi, búsqueda de pi), herramientas del agente y aviso al terminar; `tasks/` corre los procesos, lee los eventos de pi y guarda registros. |
+| `skills.rs` | Mini skills: archivos markdown con encabezado, herramientas del agente e índice para el prompt. |
+| `routines.rs` | Rutinas por horario o evento, que corren en el canal que tengan. |
 | `chats.rs` | Persistencia del chat principal (`chat.json`). |
 | `repos.rs`, `gh.rs`, `jobs.rs` | Repos locales, CLI de GitHub y operaciones largas (clone, pull, login) con progreso. |
 | `files.rs` | Búsqueda de archivos en paralelo con el crate `ignore`. |
 | `power.rs` | Apagado con `sudo -S -k poweroff`. |
 | `security/` | Escaneo de seguridad: `scan/` (fase 1, relevamiento mecánico), `review.rs` (fase 2) y `analyst.rs` (el agente de seguridad, reutilizable, con su política de sólo lectura). |
+| `telegram/` | Bot de Telegram: `api.rs` (Bot API con long polling), `format.rs` (Markdown → HTML de Telegram) y `mod.rs` (vinculación, comandos, turnos del agente en su propia conversación, rutinas por Telegram y aviso de inactividad). |
+| `activity.rs` | Última actividad del servidor (API, agente, rutinas, SSH, CPU) para el aviso de inactividad. |
+| `web.rs` | Búsqueda web (DuckDuckGo, Brave, Tavily) y lectura de páginas públicas. |
 | `cmd.rs` | Helpers para correr procesos. |
 
 ### Cliente

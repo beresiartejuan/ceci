@@ -114,7 +114,7 @@ pub struct Analyst {
 impl Analyst {
     /// Con el mismo modelo que el chat principal y el juez y el aislamiento de Ajustes.
     pub fn from_state(st: &AppState) -> Result<Self> {
-        let (provider, model) = crate::turn::chat_model(st)?;
+        let (provider, model) = crate::conversations::agent_model(st)?;
         let ai_cfg = st.config.read().unwrap().ai.clone();
         let judge = match (ai_cfg.tools.decision_provider_id.as_deref(), ai_cfg.tools.decision_model.clone()) {
             (Some(id), Some(m)) => ai_cfg.provider(id).cloned().map(|p| (p, m)),

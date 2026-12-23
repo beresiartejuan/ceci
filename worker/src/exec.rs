@@ -82,7 +82,7 @@ fn trim_output(raw: &[u8], dropped: bool) -> (String, bool) {
 
 /// Variables del worker que pasan al comando; el resto (claves de API
 /// incluidas) no.
-const KEEP_ENV: &[&str] = &[
+pub const KEEP_ENV: &[&str] = &[
     "PATH",
     "HOME",
     "USER",

@@ -22,7 +22,13 @@
 
   async function toggle(r: Routine) {
     pending = r.id;
-    const input: RoutineInput = { name: r.name, task: r.task, trigger: r.trigger, enabled: !r.enabled };
+    const input: RoutineInput = {
+      name: r.name,
+      task: r.task,
+      trigger: r.trigger,
+      enabled: !r.enabled,
+      channel: r.channel ?? "app",
+    };
     await app.run(() => api.updateRoutine(r.id, input), r.enabled ? `«${r.name}» pausada` : `«${r.name}» activada`);
     pending = null;
     app.refreshRoutines();
@@ -30,7 +36,7 @@
 
   async function runNow(r: Routine) {
     pending = r.id;
-    const busy = !!chat.streaming || !!chat.routine;
+    const busy = r.channel !== "telegram" && (!!chat.streaming || !!chat.routine);
     const ok = await app.run(() => api.runRoutine(r.id).then(() => true));
     pending = null;
     if (ok && busy) app.toast("info", `«${r.name}» va a correr apenas el chat esté libre`);
@@ -50,8 +56,8 @@
     <h1>Rutinas</h1>
     <p class="dim intro">
       Tareas que {chat.agentName} hace sola: con un horario, una vez en un momento dado o cuando pasa algo (al abrir la app,
-      al apagar el servidor…). Corren en el chat principal y el resultado aparece ahí. También las puede crear cuando se lo
-      pedís: <em>«recordame mañana a las 10 que renueve el dominio»</em>, <em>«todos los lunes revisá los repos»</em>.
+      al apagar el servidor…). Corren en el chat principal y el resultado aparece ahí (o en Telegram, si así lo elegís).
+      También las puede crear cuando se lo pedís: <em>«recordame mañana a las 10 que renueve el dominio»</em>, <em>«todos los lunes revisá los repos»</em>.
     </p>
   </div>
   <div class="head-actions">
@@ -100,6 +106,9 @@
         <div class="body">
           <div class="title">
             <strong>{r.name}</strong>
+            {#if r.channel === "telegram"}
+              <span class="badge" title="Responde en Telegram"><Icon name="send" size={11} /> Telegram</span>
+            {/if}
             {#if r.createdBy === "agent"}<span class="badge accent">creada por {chat.agentName}</span>{/if}
             {#if !r.enabled}<span class="badge">pausada</span>{/if}
             {#if running(r)}
@@ -137,7 +146,7 @@
           {:else}
             <button
               class="btn sm"
-              title="Ejecutar ahora en el chat"
+              title={r.channel === "telegram" ? "Ejecutar ahora (responde en Telegram)" : "Ejecutar ahora en el chat"}
               onclick={() => runNow(r)}
               disabled={pending === r.id || running(r) || !app.connected}
             >

@@ -9,6 +9,8 @@
   import Chat from "$lib/Chat.svelte";
   import Routines from "$lib/Routines.svelte";
   import Security from "$lib/Security.svelte";
+  import Tasks from "$lib/Tasks.svelte";
+  import { tasks } from "$lib/tasks.svelte";
   import { security } from "$lib/security.svelte";
   import Toasts from "$lib/Toasts.svelte";
   import { chat } from "$lib/chat.svelte";
@@ -31,6 +33,7 @@
     { id: "files", label: "Archivos", icon: "search" },
     { id: "chat", label: chat.agentName, icon: "sparkles" },
     { id: "routines", label: "Rutinas", icon: "clock" },
+    { id: "tasks", label: "Tareas", icon: "layers" },
     { id: "security", label: "Seguridad", icon: "shield" },
     { id: "settings", label: "Ajustes", icon: "settings" },
   ]);
@@ -59,6 +62,9 @@
           {#if item.id === "local" && app.repos.length}<span class="count">{app.repos.length}</span>{/if}
           {#if item.id === "chat" && chat.routine}<Icon name="loader" size={12} class="spin nav-busy" />{/if}
           {#if item.id === "routines" && app.routines.length}<span class="count">{app.routines.length}</span>{/if}
+          {#if item.id === "tasks" && tasks.running}
+            <span class="count busy" title="Tareas corriendo"><Icon name="loader" size={10} class="spin" /> {tasks.running}</span>
+          {/if}
           {#if item.id === "security" && security.running}<Icon name="loader" size={12} class="spin nav-busy" />{/if}
         </button>
       {/each}
@@ -120,6 +126,8 @@
       <Chat />
     {:else if app.view === "routines"}
       <Routines />
+    {:else if app.view === "tasks"}
+      <Tasks />
     {:else if app.view === "security"}
       <Security />
     {:else}
@@ -198,6 +206,13 @@
     border-radius: 99px;
     background: var(--bg-hover);
     color: var(--text-dim);
+  }
+  .count.busy {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--accent-soft);
+    color: var(--accent);
   }
   .worker {
     margin-top: auto;

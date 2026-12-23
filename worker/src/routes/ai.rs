@@ -21,6 +21,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/ai/tools", put(ai_set_tools))
         .route("/api/ai/tools/evaluate", post(ai_evaluate_command))
         .route("/api/ai/sandbox", get(ai_sandbox_status).put(ai_set_sandbox))
+        .route("/api/ai/web", put(ai_set_web))
+        .route("/api/ai/web/test", post(ai_test_web))
 }
 
 async fn ai_settings(State(st): State<AppState>) -> ApiResult<AiSettings> {
@@ -116,6 +118,9 @@ async fn ai_set_agent(State(st): State<AppState>, Json(mut a): Json<AgentProfile
         ));
     }
     update_config(&st, |cfg| {
+        // El modelo del agente se cambia desde el chat, no desde acá.
+        a.provider_id = cfg.ai.agent.provider_id.clone();
+        a.model = cfg.ai.agent.model.clone();
         cfg.ai.agent = a;
         Ok(())
     })
@@ -140,12 +145,57 @@ async fn ai_set_tools(State(st): State<AppState>, Json(t): Json<ToolSettings>) -
         cfg.ai.tools = ToolSettings {
             decision_model: t.decision_model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()),
             default_cwd: t.default_cwd.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()),
-            // El aislamiento se guarda aparte (`PUT /api/ai/sandbox`).
+            // El aislamiento y la web se guardan aparte (`PUT /api/ai/sandbox`, `PUT /api/ai/web`).
             sandbox: cfg.ai.tools.sandbox.clone(),
+            web: cfg.ai.tools.web.clone(),
+            tasks: cfg.ai.tools.tasks.clone(),
             ..t
         };
         Ok(())
     })
+}
+
+/// Búsqueda web: proveedor y su clave (la clave nunca vuelve al cliente).
+async fn ai_set_web(State(st): State<AppState>, Json(input): Json<WebSettingsInput>) -> ApiResult<AiSettings> {
+    update_config(&st, |cfg| {
+        let id = config::web_key_id(input.provider);
+        match input.api_key.as_deref().map(str::trim) {
+            Some("") => {
+                cfg.ai.web_keys.remove(id);
+            }
+            Some(k) => {
+                cfg.ai.web_keys.insert(id.to_string(), k.to_string());
+            }
+            None => {}
+        }
+        if input.enabled && input.provider.needs_key() && cfg.ai.web_key(input.provider).is_none() {
+            return Err(AppError::bad("ese buscador necesita una clave"));
+        }
+        cfg.ai.tools.web = WebSettings { enabled: input.enabled, provider: input.provider, has_key: false };
+        Ok(())
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct WebTest {
+    query: String,
+}
+
+/// Una búsqueda de prueba con el buscador configurado.
+async fn ai_test_web(State(st): State<AppState>, Json(t): Json<WebTest>) -> ApiResult<Vec<WebSearchResult>> {
+    let (provider, key) = {
+        let cfg = st.config.read().unwrap();
+        let provider = cfg.ai.tools.web.provider;
+        (provider, cfg.ai.web_key(provider))
+    };
+    let query = t.query.trim();
+    if query.is_empty() {
+        return Err(AppError::bad("escribí qué buscar"));
+    }
+    let results = crate::web::search(&st.http, provider, key.as_deref(), query, 5)
+        .await
+        .map_err(|e| AppError::bad(format!("{e:#}")))?;
+    Ok(Json(results))
 }
 
 async fn ai_set_sandbox(State(st): State<AppState>, Json(s): Json<SandboxSettings>) -> ApiResult<AiSettings> {

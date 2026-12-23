@@ -19,7 +19,20 @@
     if (saved && !form) form = { ...saved };
   });
 
-  let dirty = $derived(!!form && !!saved && JSON.stringify(form) !== JSON.stringify(saved));
+  /** Lo que se edita acá (el modelo se cambia desde el chat). */
+  const editable = (a: AgentProfile) => [a.name, a.profile, Number(a.contextLimit), Number(a.compactAt)];
+  let dirty = $derived(!!form && !!saved && JSON.stringify(editable(form)) !== JSON.stringify(editable(saved)));
+
+  // Modelo del agente: el guardado o, si todavía no hay, el que se usaría por defecto.
+  let agentModel = $derived.by(() => {
+    const s = chat.settings;
+    if (!s) return null;
+    const pid = s.agent.providerId ?? s.defaultProvider ?? s.providers[0]?.id ?? null;
+    const p = s.providers.find((x) => x.id === pid);
+    if (!p) return null;
+    const model = (s.agent.providerId ? s.agent.model : null) || p.defaultModel || "";
+    return { provider: p.name, model, fallback: !s.agent.providerId };
+  });
   let initial = $derived(form?.name.trim().charAt(0).toUpperCase() || "C");
 
   async function save() {
@@ -32,6 +45,9 @@
           profile: form!.profile.trim(),
           contextLimit: Number(form!.contextLimit),
           compactAt: Number(form!.compactAt),
+          // El modelo no se toca desde acá: se manda el actual tal cual.
+          providerId: saved?.providerId ?? null,
+          model: saved?.model ?? null,
         }),
       "Perfil del agente guardado",
     );
@@ -58,6 +74,23 @@
           <span>Nombre</span>
           <input class="input" bind:value={form.name} maxlength="40" placeholder="Ceci" />
         </label>
+      </div>
+      <div class="model-row">
+        <Icon name="cpu" size={14} />
+        <div class="model-text">
+          <span>
+            Modelo del agente:
+            {#if agentModel}
+              <strong>{agentModel.provider}</strong> · <span class="mono">{agentModel.model || "sin modelo"}</span>
+              {#if agentModel.fallback}<span class="faint">(por defecto)</span>{/if}
+            {:else}
+              <span class="faint">ninguno (agregá un proveedor)</span>
+            {/if}
+          </span>
+          <span class="faint small">
+            Se cambia desde el selector del chat; lo usan también Telegram, las rutinas y el agente de seguridad.
+          </span>
+        </div>
       </div>
       <div class="limits">
         <label>
@@ -137,6 +170,28 @@
   .grow {
     flex: 1;
     min-width: 0;
+  }
+  .model-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    font-size: 13px;
+  }
+  .model-row > :global(svg) {
+    margin-top: 2px;
+    color: var(--text-faint);
+    flex-shrink: 0;
+  }
+  .model-text {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .unit {
     display: flex;

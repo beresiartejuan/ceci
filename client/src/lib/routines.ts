@@ -5,7 +5,8 @@
 import type { AppEvent, RoutineInput, RoutineTrigger } from "./types";
 
 export const EVENT_LABELS: Record<AppEvent, string> = {
-  workerStarted: "al arrancar el servidor",
+  systemBoot: "al prender la máquina del servidor",
+  workerStarted: "al arrancar el worker (también al reiniciarlo)",
   appOpened: "cada vez que se abre la app",
   firstOpenOfDay: "la primera vez que se abre la app en el día",
   powerOff: "al apagar el servidor desde la app",
@@ -128,6 +129,7 @@ export const EXAMPLES: (RoutineInput & { icon: string })[] = [
     task: "Contame el estado del servidor: espacio en disco, servicios caídos y repos con cambios sin subir.",
     trigger: { type: "event", event: "firstOpenOfDay" },
     enabled: true,
+    channel: "app",
   },
   {
     icon: "branch",
@@ -135,6 +137,7 @@ export const EXAMPLES: (RoutineInput & { icon: string })[] = [
     task: "Revisá los repos del worker: cuáles están atrasados respecto de GitHub, cuáles tienen cambios sin commitear y cuáles commits sin subir. Haceme un resumen corto.",
     trigger: { type: "schedule", cron: "0 10 * * 1" },
     enabled: true,
+    channel: "app",
   },
   {
     icon: "power",
@@ -142,5 +145,24 @@ export const EXAMPLES: (RoutineInput & { icon: string })[] = [
     task: "Fijate que no haya repos con cambios sin commitear y avisame en el chat.",
     trigger: { type: "event", event: "powerOff" },
     enabled: true,
+    channel: "app",
   },
 ];
+
+/** Rutina de buenos días por Telegram al prender el servidor (acceso rápido en Ajustes → Telegram). */
+export const GOOD_MORNING: RoutineInput = {
+  name: "Buenos días",
+  task:
+    "Saludame con un buenos días corto desde el servidor, pensado para leer en el teléfono. " +
+    "Contame en pocas líneas cómo está el servidor: hace cuánto está prendido (uptime), cuánto espacio libre queda en disco " +
+    "y, si se puede ver rápido, si hay actualizaciones pendientes. Si alguna rutina falló hace poco o quedó algo pendiente, " +
+    "mencionalo en una línea. Terminá con una pregunta amable sobre qué hay para hacer hoy. " +
+    "Nada de tablas ni bloques largos: mensajes cortos y claros.",
+  trigger: { type: "event", event: "systemBoot" },
+  enabled: true,
+  channel: "telegram",
+};
+
+/** Ya hay una rutina que responde por Telegram al prender la máquina. */
+export const isGoodMorning = (r: { trigger: RoutineTrigger; channel: RoutineInput["channel"] }) =>
+  r.trigger.type === "event" && r.trigger.event === "systemBoot" && r.channel === "telegram";

@@ -12,7 +12,7 @@ HTTP + JSON (`camelCase`) sobre Tailscale; los tipos están en [`crates/protocol
 | GET | `/api/status` | host, versión, git, gh, disco |
 | GET/PUT | `/api/config` | carpeta raíz de repos |
 | GET | `/api/jobs` | operaciones en curso (clone, pull, login) |
-| GET | `/api/events` | eventos en vivo (SSE): `job`, `reposChanged`, `authChanged`, `configChanged`, `routinesChanged`, `chatChanged`, `routineStarted {id, name}`, `routineFinished {id, name, ok, error}` |
+| GET | `/api/events` | eventos en vivo (SSE): `job`, `reposChanged`, `authChanged`, `configChanged`, `routinesChanged`, `chatChanged`, `routineStarted {id, name}`, `routineFinished {id, name, ok, error}`, `telegramChanged`, `skillsChanged`, `tasksChanged {id}`, `securityScanChanged {id, status}` |
 | POST | `/api/system/poweroff` | `{ "password": "…" }` de sudo; primero valida la contraseña, después corre las rutinas `powerOff` (hasta ~3 minutos) y apaga. 204 si se apaga, 403 si la contraseña es incorrecta |
 | POST | `/api/app/opened` | la app se abrió (una vez por arranque) → `{firstOfDay, routines}`; dispara las rutinas `appOpened` y `firstOpenOfDay` |
 
@@ -47,7 +47,7 @@ HTTP + JSON (`camelCase`) sobre Tailscale; los tipos están en [`crates/protocol
 | PUT | `/api/ai/defaults` | proveedor por defecto |
 | GET | `/api/ai/providers/{id}/models` | modelos del proveedor |
 | GET | `/api/ai/providers/{id}/decision-models` | modelos de decisión para el juez |
-| PUT | `/api/ai/agent` | nombre, perfil, `contextLimit`, `compactAt` |
+| PUT | `/api/ai/agent` | nombre, perfil, `contextLimit`, `compactAt` (el modelo del agente, `providerId`/`model`, lo cambia el chat al mandar un mensaje) |
 | PUT | `/api/ai/tools` | habilitar comandos, nivel de confianza, juez, carpeta y tiempo máximo (ignora `sandbox`: se guarda con la ruta siguiente) |
 | GET | `/api/ai/sandbox` | `{bwrap, systemdRun, cpus, memoryTotalMb, testError, dnsError}`: versión de bubblewrap (o `null`), si hay `systemd-run` para los límites, núcleos y RAM del worker, y el error de una prueba real con la config guardada y de una resolución de DNS desde adentro (`null` = anduvo) |
 | PUT | `/api/ai/sandbox` | `{isolate, writable?, limits, memoryMaxMb, cpuPercent, tasksMax}` → ajustes de IA; valores fuera de rango → 400 `{error}` |
@@ -76,7 +76,54 @@ Eventos del stream del chat (`type`): `context`, `compacting`, `compacted`, `rec
 | POST | `/api/routines/{id}/run` | ejecutar ya, en segundo plano (204); si el chat está ocupado, espera |
 | POST | `/api/routines/preview` | disparador → `{description, next}` (próximas ejecuciones en segundos Unix); 400 si el cron es inválido o la fecha ya pasó |
 
-`trigger` (`type`): `{type: "schedule", cron}` (5 campos, hora local del worker), `{type: "once", at}` (segundos Unix) o `{type: "event", event}` con `workerStarted`, `appOpened`, `firstOpenOfDay` o `powerOff`. Ver [Rutinas y eventos](agente.md#rutinas-y-eventos).
+`trigger` (`type`): `{type: "schedule", cron}` (5 campos, hora local del worker), `{type: "once", at}` (segundos Unix) o `{type: "event", event}` con `systemBoot`, `workerStarted`, `appOpened`, `firstOpenOfDay` o `powerOff`. `channel`: `app` (por defecto) o `telegram`. Ver [Rutinas y eventos](agente.md#rutinas-y-eventos).
+
+## IA: búsqueda web
+
+| Método | Ruta | |
+|---|---|---|
+| PUT | `/api/ai/web` | `{enabled, provider, apiKey?}` (`provider`: `duckDuckGo`, `brave`, `tavily`; `apiKey` omitido no toca la clave, `""` la borra) → ajustes de IA |
+| POST | `/api/ai/web/test` | `{query}` → `[{title, url, snippet}]` |
+
+## Tareas en segundo plano
+
+| Método | Ruta | |
+|---|---|---|
+| GET | `/api/tasks` | tareas, de la más nueva a la más vieja |
+| GET | `/api/tasks/{id}?tail=` | tarea + final del registro (`{task, log, truncated}`) |
+| POST | `/api/tasks` | `{kind: "pi"\|"command", title, input, cwd, timeoutMinutes?}`: lanzar desde la app (avisa en el chat de la app) |
+| POST | `/api/tasks/{id}/cancel` | cortar (204; 409 si no corre) |
+| DELETE | `/api/tasks/{id}` | borrar registro (204; 409 si corre) |
+| GET | `/api/tasks/pi` | `{installed, path, version, node, ready, problem}` |
+| PUT | `/api/tasks/settings` | `{enabled, piProviderId, piModel, piThinking, maxRunning, defaultTimeoutMinutes, maxTimeoutMinutes, notify}` → ajustes de IA |
+
+Cada cambio emite `tasksChanged {id}` (`id` nulo: cambió la lista). Ver [Tareas en segundo plano y pi](agente.md#tareas-en-segundo-plano-y-pi).
+
+## Skills
+
+| Método | Ruta | |
+|---|---|---|
+| GET | `/api/skills` | todas: `{name, description, content, enabled, createdBy, createdAt, updatedAt, updatedBy}` |
+| POST | `/api/skills` | `{name, description, content, enabled}` → skill nueva (409 si ya existe) |
+| PUT | `/api/skills/{name}` | editar (puede renombrar) |
+| DELETE | `/api/skills/{name}` | borrar (204) |
+
+Cada cambio emite `skillsChanged`. Ver [Mini skills](agente.md#mini-skills).
+
+## Telegram
+
+| Método | Ruta | |
+|---|---|---|
+| GET | `/api/telegram` | estado: `{settings, hasToken, botUsername, paired, pairedName, connected, error, pairing, messages, lastActivityAt}` |
+| PUT | `/api/telegram/token` | `{token}`: lo comprueba con Telegram y lo guarda (un bot nuevo empieza sin cuenta vinculada) |
+| DELETE | `/api/telegram/token` | quitar el token y desvincular |
+| PUT | `/api/telegram/settings` | `{enabled, allowTools, idleNudge, idleMinutes, quietFrom, quietTo}` |
+| POST | `/api/telegram/pairing` | código de vinculación nuevo → `pairing: {code, link, expiresAt}` |
+| DELETE | `/api/telegram/pairing` | desvincular la cuenta y cancelar el código pendiente |
+| POST | `/api/telegram/test` | mandar un mensaje de prueba (204) |
+| DELETE | `/api/telegram/chat` | borrar la conversación de Telegram (204; 409 si está respondiendo) |
+
+Todas devuelven el estado salvo las que dicen 204. Ver [Telegram](agente.md#telegram).
 
 ## Seguridad
 

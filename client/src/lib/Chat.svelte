@@ -6,6 +6,7 @@
   import Markdown from "./Markdown.svelte";
   import ToolCallCard from "./ToolCallCard.svelte";
   import RecalledMemories from "./RecalledMemories.svelte";
+  import { STATE_LABEL, STATE_STYLE } from "./tasks.svelte";
   import type { ChatMessage } from "./types";
 
   let draft = $state("");
@@ -211,6 +212,23 @@
               </summary>
               <div class="compaction-body"><Markdown source={m.content} /></div>
             </details>
+          {:else if m.task}
+            {const ts = $derived(STATE_STYLE[m.task.state] ?? STATE_STYLE.done)}
+            <div class="msg routine task-msg">
+              <div class="routine-head">
+                <Icon name="layers" size={13} />
+                <button class="task-link" title="Abrir en Tareas" onclick={() => m.task && app.openTask(m.task.id)}>
+                  Tarea «{m.task.title}» terminó
+                  <span class={["task-state", ts.kind]}>({STATE_LABEL[m.task.state] ?? m.task.state})</span>
+                </button>
+              </div>
+              {#if m.content.trim()}
+                <details class="task-note">
+                  <summary class="faint">Ver el aviso</summary>
+                  <div class="routine-task">{m.content}</div>
+                </details>
+              {/if}
+            </div>
           {:else if m.role === "user" && m.routine}
             <div class="msg routine">
               <div class="routine-head">
@@ -497,6 +515,35 @@
     text-align: center;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+  .task-link {
+    all: unset;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+    text-align: center;
+  }
+  .task-link:hover {
+    color: var(--text);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .task-link:focus-visible {
+    outline: 2px solid var(--accent);
+  }
+  .task-state.danger {
+    color: var(--danger);
+  }
+  .task-state.warn {
+    color: var(--warn);
+  }
+  .task-note {
+    max-width: 640px;
+    text-align: center;
+  }
+  .task-note summary {
+    cursor: pointer;
+    font-size: 12px;
+    text-align: center;
   }
   .routine-notice {
     display: flex;

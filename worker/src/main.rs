@@ -5,15 +5,19 @@
 //! - `agent`, `turn`, `ai`, `context`, `memory`, `screen`, `decisions`, `exec`, `sandbox`: el agente de IA.
 //! - `routines`: tareas del agente por horario o por evento.
 //! - `security`: escaneos de seguridad (relevamiento + agente de seguridad).
+//! - `telegram`: hablar con el agente desde Telegram; `activity`: aviso de inactividad.
 //! - `repos`, `gh`, `jobs`, `files`, `power`, `cmd`: operaciones sobre la máquina.
 
+mod activity;
 mod agent;
 mod ai;
 mod chats;
 mod cmd;
 mod config;
 mod context;
+mod conversations;
 mod decisions;
+mod delegate;
 mod exec;
 mod files;
 mod gh;
@@ -26,8 +30,12 @@ mod routines;
 mod sandbox;
 mod screen;
 mod security;
+mod skills;
 mod state;
+mod tasks;
+mod telegram;
 mod turn;
+mod web;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -80,19 +88,28 @@ async fn main() -> anyhow::Result<()> {
     let (events, _) = broadcast::channel(256);
     let cfg = config::load()?;
     let routines = routines::Routines::load(events.clone())?;
+    let skills = skills::Skills::load(events.clone())?;
+    let tasks = tasks::Tasks::load(events.clone())?;
     tracing::info!("config: {}", config::config_path().display());
     let state = AppState {
         config: Arc::new(RwLock::new(cfg.clone())),
         jobs: Jobs::new(events.clone()),
         routines,
+        skills,
+        tasks,
         events,
         http: ai::http_client(),
-        chat_busy: Default::default(),
+        conversations: Default::default(),
         memory: Default::default(),
         powering_off: Default::default(),
         security: security::Security::init(),
+        activity: Default::default(),
+        telegram: Default::default(),
     };
     routines::spawn_scheduler(state.clone());
+    activity::spawn_watch(state.activity.clone());
+    telegram::spawn(state.clone());
+    tokio::spawn(delegate::stop_orphans());
     let app = routes::router(state);
 
     // Tailscale puede tardar en levantar al arrancar la máquina: reintentamos.

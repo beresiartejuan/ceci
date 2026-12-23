@@ -1,7 +1,6 @@
 //! Estado compartido de la API y tipo de error de los handlers.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
 use axum::Json;
@@ -11,7 +10,7 @@ use ceci_protocol::{AiSettings, ApiError, WorkerEvent};
 use tokio::sync::broadcast;
 
 use crate::jobs::Jobs;
-use crate::{config, memory, routines, security};
+use crate::{activity, config, conversations, memory, routines, security, skills, tasks, telegram};
 
 /// Estado compartido por todos los handlers (barato de clonar).
 #[derive(Clone)]
@@ -20,12 +19,20 @@ pub struct AppState {
     pub jobs: Jobs,
     pub events: broadcast::Sender<WorkerEvent>,
     pub http: reqwest::Client,
-    /// El chat principal está respondiendo o compactando.
-    pub chat_busy: Arc<AtomicBool>,
+    /// Las conversaciones del agente principal (una por canal).
+    pub conversations: conversations::Conversations,
     /// Memoria semántica del agente.
     pub memory: memory::Store,
     /// Rutinas del agente (por horario o por evento).
     pub routines: routines::Routines,
+    /// Mini skills del agente principal.
+    pub skills: skills::Skills,
+    /// Tareas en segundo plano (pi y procesos).
+    pub tasks: tasks::Tasks,
+    /// Última actividad del servidor (para el aviso de inactividad).
+    pub activity: activity::Activity,
+    /// Conexión con Telegram.
+    pub telegram: telegram::Telegram,
     /// Escaneos de seguridad (a lo sumo uno a la vez).
     pub security: security::Security,
     /// Evita dos intentos de apagado a la vez.
@@ -79,7 +86,7 @@ pub fn ai_settings_of(cfg: &config::FileConfig) -> AiSettings {
         default_provider: cfg.ai.default_provider.clone(),
         agent: cfg.ai.agent.clone(),
         memory: cfg.ai.memory.clone(),
-        tools: cfg.ai.tools.clone(),
+        tools: cfg.ai.tools_view(),
     }
 }
 

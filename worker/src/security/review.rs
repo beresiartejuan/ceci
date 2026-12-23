@@ -24,7 +24,7 @@ const MAX_MATERIAL: usize = 60_000;
 
 /// Proveedor y modelo del agente: los mismos que usa el chat.
 pub fn model_for(st: &AppState) -> Result<(ProviderConfig, String), AppError> {
-    crate::turn::chat_model(st).map_err(|e| AppError::bad(format!("{e:#}")))
+    crate::conversations::agent_model(st).map_err(|e| AppError::bad(format!("{e:#}")))
 }
 
 const GOAL: &str = "Tarea: auditoría de seguridad completa de esta máquina (el worker de ceci). Abajo está el \

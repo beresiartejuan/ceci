@@ -27,6 +27,32 @@ ceci está pensado para una sola persona y su propia red. Esto es lo que protege
 - El juez recibe una nota para ignorar instrucciones escondidas en el comando, y un comando que no tiene que ver con el pedido se bloquea en cualquier nivel.
 - La lista de vigilancia es estática: un comando que no la toca corre sin pasar por el juez. Con nivel de confianza alto, además, el agente puede borrar o modificar archivos de tu usuario: elegí el nivel con eso en mente.
 
+## Tareas delegadas a pi
+
+pi es un agente de código sin juez ni aprobaciones propias: hace lo que su modelo decide dentro de lo que le permite el sistema. Por eso:
+- **Al lanzarse:** la tarea pasa por el juez de ceci.
+- **Dónde corre:** en un perfil de aislamiento propio. Sólo puede escribir en la carpeta de la tarea (dentro de tu HOME) y en su config. Las carpetas y archivos con credenciales y los datos de ceci quedan ocultos, igual que el socket de Docker. Tiene sus propios procesos y los mismos límites de memoria y CPU.
+- **Qué queda registrado:** todo lo que hace, más los cambios del repo al final.
+
+Lo que **no** frena:
+- Puede leer el resto de tu HOME que no esté en la lista de ocultos y usar la red, así que una inyección de prompt en el repo podría llevarse lo que esté a la vista.
+- Puede romper o borrar cosas dentro de la carpeta de la tarea.
+
+Delegale repos donde tengas todo en git y revisá el diff antes de dar algo por bueno.
+
+## Telegram
+
+- El bot sólo le responde a una cuenta, vinculada con un código de un solo uso que se genera en la app y vence en 10 minutos (5 intentos fallidos lo anulan). Mensajes de otras cuentas, de grupos o de canales se ignoran.
+- **Quien tenga tu cuenta de Telegram puede darle órdenes al agente**: lo mismo que desde la app, con la lista de vigilancia y el juez. Si no querés comandos desde el teléfono, desactivá **Puede ejecutar comandos desde Telegram**. Conviene tener la verificación en dos pasos de Telegram activada.
+- Los mensajes pasan por los servidores de Telegram (los chats con bots no tienen cifrado de extremo a extremo). No le mandes secretos.
+- El token del bot vive en `worker.json` (`600`), nunca vuelve a la app ni aparece en los logs (las URLs de la Bot API lo llevan adentro, así que los errores se registran sin la URL).
+- No se puede apagar el servidor desde Telegram: la contraseña de sudo no viaja por un chat.
+
+## Búsqueda web
+
+- `web_search` manda la búsqueda al proveedor elegido (DuckDuckGo, Brave o Tavily).
+- `read_page` corre en el worker, no en el aislamiento, así que valida cada dirección: sólo `http(s)` y sólo IPs públicas. Rechaza loopback, la red local, link-local, Tailscale (`100.64.0.0/10`), IPv6 privadas y multicast. Fija la IP validada para el pedido y revisa cada redirección. Así no sirve para llegar a servicios de tu red. El DNS es el del sistema, no Quad9.
+
 ## Escaneo de seguridad
 
 En la sección **Seguridad** de la app se escanea el worker entero. **Sólo se lanza a mano**: no hay herramienta para que el agente principal lo dispare ni disparador de rutinas. Tiene dos fases separadas.

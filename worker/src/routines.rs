@@ -15,17 +15,16 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use ceci_protocol::{
-    AppEvent, ChatMessage, ChatRole, ChatStreamEvent, Routine, RoutineInput, RoutineOrigin, RoutinePreview, RoutineRef,
+    AppEvent, Channel, ChatMessage, ChatRole, Routine, RoutineInput, RoutineOrigin, RoutinePreview, RoutineRef,
     RoutineRun, RoutineTrigger, WorkerEvent,
 };
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone};
 use croner::Cron;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{Notify, broadcast};
 
 use crate::state::AppState;
-use crate::turn::{self, ChatBusy};
-use crate::{agent, chats};
+use crate::{chats, conversations};
 
 /// Cuánto espera una rutina a que se libere el chat.
 const WAIT_FOR_CHAT: Duration = Duration::from_secs(30 * 60);
@@ -35,6 +34,24 @@ pub const POWER_OFF_BUDGET: Duration = Duration::from_secs(3 * 60);
 /// (que haya red y DNS).
 const STARTUP_DELAY: Duration = Duration::from_secs(20);
 const MAX_ROUTINES: usize = 100;
+/// El worker arrancó "al prender la máquina" si la máquina lleva menos que esto encendida.
+const BOOT_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// Espera tras el booteo antes de las rutinas de `systemBoot` (red, DNS, Tailscale).
+const BOOT_DELAY: Duration = Duration::from_secs(45);
+
+fn boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Tiempo que lleva prendida la máquina.
+pub fn uptime() -> Option<Duration> {
+    let text = std::fs::read_to_string("/proc/uptime").ok()?;
+    let secs: f64 = text.split_whitespace().next()?.parse().ok()?;
+    Some(Duration::from_secs_f64(secs))
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +61,9 @@ struct FileData {
     /// Último día (hora local) en que se abrió la app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_app_open_day: Option<NaiveDate>,
+    /// Último booteo de la máquina ya atendido (`/proc/sys/kernel/random/boot_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_boot_id: Option<String>,
 }
 
 /// Las rutinas guardadas (barato de clonar).
@@ -95,7 +115,11 @@ impl Routines {
     /// Aplica un cambio, lo guarda y avisa. Si falla, queda todo como estaba.
     fn modify<T>(&self, f: impl FnOnce(&mut FileData) -> Result<T>) -> Result<T> {
         let mut data = self.0.data.lock().unwrap();
-        let mut copy = FileData { routines: data.routines.clone(), last_app_open_day: data.last_app_open_day };
+        let mut copy = FileData {
+            routines: data.routines.clone(),
+            last_app_open_day: data.last_app_open_day,
+            last_boot_id: data.last_boot_id.clone(),
+        };
         let out = f(&mut copy)?;
         save(&self.0.path, &copy)?;
         *data = copy;
@@ -113,6 +137,7 @@ impl Routines {
             task: input.task,
             trigger: input.trigger,
             enabled: input.enabled,
+            channel: input.channel,
             created_by: origin,
             created_at: chats::now(),
             next_run: None,
@@ -137,6 +162,7 @@ impl Routines {
             r.task = input.task;
             r.trigger = input.trigger;
             r.enabled = input.enabled;
+            r.channel = input.channel;
             Ok(Some(r.clone()))
         })?;
         Ok(updated.map(|r| with_next_run(r, Local::now())))
@@ -175,6 +201,22 @@ impl Routines {
     }
 
     /// Anota que se abrió la app; `true` si es la primera vez en el día.
+    /// Si este booteo de la máquina es nuevo (y lo anota). La primera vez que
+    /// se ve un booteo cuenta como nuevo sólo si la máquina se prendió hace poco.
+    fn mark_boot(&self, boot_id: &str, recent: bool) -> bool {
+        if self.0.data.lock().unwrap().last_boot_id.as_deref() == Some(boot_id) {
+            return false;
+        }
+        let res = self.modify(|d| {
+            d.last_boot_id = Some(boot_id.to_string());
+            Ok(())
+        });
+        if let Err(e) = res {
+            tracing::warn!("rutinas: {e:#}");
+        }
+        recent
+    }
+
     pub fn mark_app_opened(&self) -> bool {
         let today = Local::now().date_naive();
         if self.0.data.lock().unwrap().last_app_open_day == Some(today) {
@@ -429,6 +471,16 @@ pub fn spawn_scheduler(st: AppState) {
                 fire_event(&st, AppEvent::WorkerStarted);
             });
         }
+        if let Some(boot_id) = boot_id() {
+            let recent = uptime().is_some_and(|u| u < BOOT_WINDOW);
+            if st.routines.mark_boot(&boot_id, recent) {
+                let st = st.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(BOOT_DELAY).await;
+                    fire_event(&st, AppEvent::SystemBoot);
+                });
+            }
+        }
         let mut last = started;
         loop {
             let wait = st
@@ -475,7 +527,8 @@ pub async fn run(st: &AppState, routine: Routine, cause: String) -> Option<Strin
         let _ = st.routines.set_enabled(&routine.id, false);
     }
     st.routines.record(&routine.id, RoutineRun { started_at, finished_at: None, ok: false, error: None });
-    let error = run_in_chat(st, &routine, cause).await.err().map(|e| format!("{e:#}"));
+    let outcome = run_in_channel(st, &routine, cause).await;
+    let error = outcome.err().map(|e| format!("{e:#}"));
     if let Some(e) = &error {
         tracing::warn!("rutina «{}»: {e}", routine.name);
     }
@@ -492,59 +545,31 @@ pub async fn run(st: &AppState, routine: Routine, cause: String) -> Option<Strin
     error
 }
 
-async fn run_in_chat(st: &AppState, routine: &Routine, cause: String) -> Result<()> {
-    let busy =
-        ChatBusy::wait(st, WAIT_FOR_CHAT).await.ok_or_else(|| anyhow!("el chat estuvo ocupado demasiado tiempo"))?;
-    let mut conv = chats::load()?;
-    let ai_cfg = st.config.read().unwrap().ai.clone();
-    let provider_id = conv
-        .provider_id
-        .clone()
-        .or(ai_cfg.default_provider.clone())
-        .ok_or_else(|| anyhow!("no hay ningún proveedor de IA configurado"))?;
-    let provider =
-        ai_cfg.provider(&provider_id).cloned().ok_or_else(|| anyhow!("no existe el proveedor {provider_id}"))?;
-    let model = conv
-        .model
-        .clone()
-        .or(provider.default_model.clone())
-        .ok_or_else(|| anyhow!("no hay modelo elegido: mandá un mensaje en el chat primero"))?;
-
-    let message = ChatMessage {
-        routine: Some(RoutineRef { id: routine.id.clone(), name: routine.name.clone(), cause }),
-        ..ChatMessage::new(ChatRole::User, routine.task.clone(), chats::now())
-    };
-    conv.messages.push(message);
-    conv.updated_at = chats::now();
-    chats::save(&conv)?;
-    st.notify(WorkerEvent::ChatChanged);
+/// Corre la rutina en la conversación de su canal, como un pedido más,
+/// esperando a que el canal se libere.
+async fn run_in_channel(st: &AppState, routine: &Routine, cause: String) -> Result<()> {
+    let channel = routine.channel;
+    if channel == Channel::Telegram {
+        crate::telegram::ensure_linked(st)?;
+    }
+    let lease = st
+        .conversations
+        .acquire(channel, WAIT_FOR_CHAT)
+        .await
+        .ok_or_else(|| anyhow!("{} estuvo ocupado demasiado tiempo", channel.label()))?;
     st.notify(WorkerEvent::RoutineStarted { id: routine.id.clone(), name: routine.name.clone() });
-
-    let turn = turn::build(st, conv, provider, model, None, true);
-    let (tx, mut rx) = mpsc::channel::<ChatStreamEvent>(256);
-    let events = st.events.clone();
-    // Nadie mira el stream: se avisa a los clientes cada vez que el chat cambia.
-    let watcher = tokio::spawn(async move {
-        let mut error = None;
-        while let Some(ev) = rx.recv().await {
-            match ev {
-                ChatStreamEvent::StepDone { .. } | ChatStreamEvent::Compacted { .. } => {
-                    let _ = events.send(WorkerEvent::ChatChanged);
-                }
-                ChatStreamEvent::Done { message } => {
-                    error = message.error.clone();
-                    let _ = events.send(WorkerEvent::ChatChanged);
-                }
-                _ => {}
-            }
-        }
-        error
-    });
-    agent::run(turn, tx).await;
-    drop(busy);
-    match watcher.await {
-        Ok(Some(e)) => bail!(e),
-        _ => Ok(()),
+    let request = conversations::Request {
+        message: ChatMessage {
+            routine: Some(RoutineRef { id: routine.id.clone(), name: routine.name.clone(), cause }),
+            ..ChatMessage::new(ChatRole::User, routine.task.clone(), chats::now())
+        },
+        allow_tools: true,
+        temperature: None,
+        background: true,
+    };
+    match channel {
+        Channel::App => conversations::run_unattended(st, lease, request).await,
+        Channel::Telegram => crate::telegram::run_turn(st, lease, request).await,
     }
 }
 
@@ -558,7 +583,7 @@ mod tests {
     }
 
     fn input(trigger: RoutineTrigger) -> RoutineInput {
-        RoutineInput { name: "Prueba".into(), task: "Hacer algo".into(), trigger, enabled: true }
+        RoutineInput { name: "Prueba".into(), task: "Hacer algo".into(), trigger, enabled: true, channel: Channel::App }
     }
 
     #[test]

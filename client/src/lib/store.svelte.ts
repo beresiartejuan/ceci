@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { chat } from "./chat.svelte";
 import { security } from "./security.svelte";
+import { tasks, STATE_LABEL } from "./tasks.svelte";
 import { isRunning } from "./securityUi";
 import { errorMessage } from "./format";
 import type {
@@ -13,14 +14,38 @@ import type {
   Routine,
   SandboxStatus,
   Settings,
+  Skill,
+  TelegramStatus,
   WorkerEvent,
   WorkerStatus,
 } from "./types";
 
-export type View = "local" | "github" | "files" | "chat" | "routines" | "security" | "settings";
+export type View = "local" | "github" | "files" | "chat" | "routines" | "tasks" | "security" | "settings";
 
 /** Secciones de Ajustes (null = la grilla de accesos rápidos). */
-export type SettingsTab = "worker" | "repos" | "github" | "providers" | "agent" | "memory" | "tools" | "sandbox";
+export type SettingsTab =
+  | "worker"
+  | "repos"
+  | "github"
+  | "telegram"
+  | "providers"
+  | "agent"
+  | "memory"
+  | "skills"
+  | "tools"
+  | "web"
+  | "tasks"
+  | "sandbox";
+
+const SKILLS_SEEN_KEY = "ceci.skillsSeenAt";
+
+function readSeen(): number {
+  try {
+    return Number(localStorage.getItem(SKILLS_SEEN_KEY)) || 0;
+  } catch {
+    return 0;
+  }
+}
 
 interface Toast {
   id: number;
@@ -63,6 +88,18 @@ class AppStore {
   sandboxError = $state<string | null>(null);
   private sandboxSeq = 0;
 
+  /** Conexión con Telegram (bot, cuenta vinculada, ajustes). */
+  telegram = $state<TelegramStatus | null>(null);
+  telegramError = $state<string | null>(null);
+  private telegramSeq = 0;
+
+  /** Mini skills del agente (convenciones en markdown). */
+  skills = $state<Skill[] | null>(null);
+  skillsError = $state<string | null>(null);
+  private skillsSeq = 0;
+  /** Hasta cuándo (segundos Unix) ya viste las skills: lo posterior del agente es "nuevo". */
+  skillsSeenAt = $state(readSeen());
+
   toasts = $state<Toast[]>([]);
   private toastId = 0;
 
@@ -83,6 +120,12 @@ class AppStore {
       if (e.payload.connected) this.notifyOpened();
       if (e.payload.connected && was !== true) this.refreshAll();
     });
+    tasks.onFinished = (t) => {
+      // En la vista de Tareas ya se ve; afuera, un aviso.
+      if (this.view === "tasks") return;
+      const text = `Tarea «${t.title}»: ${STATE_LABEL[t.state]}`;
+      this.toast(t.state === "done" ? "ok" : t.state === "cancelled" ? "info" : "error", text);
+    };
     await listen<WorkerEvent>("worker-event", (e) => this.onEvent(e.payload));
     this.refreshAll();
   }
@@ -108,21 +151,38 @@ class AppStore {
       case "routinesChanged":
         this.refreshRoutines();
         break;
+      case "telegramChanged":
+        this.refreshTelegram();
+        break;
+      case "skillsChanged":
+        this.refreshSkills();
+        break;
+      case "tasksChanged":
+        tasks.onChanged(ev.id);
+        break;
       case "chatChanged":
         // `loadChat` no hace nada mientras llega una respuesta pedida desde acá.
         chat.loadChat();
         break;
-      case "routineStarted":
-        chat.routine = { id: ev.id, name: ev.name };
-        this.toast("info", `${chat.agentName} está corriendo la rutina «${ev.name}»`);
+      case "routineStarted": {
+        // Las de Telegram no ocupan el chat de la app.
+        const inTelegram = this.channelOf(ev.id) === "telegram";
+        if (!inTelegram) chat.routine = { id: ev.id, name: ev.name };
+        this.toast(
+          "info",
+          `${chat.agentName} está corriendo la rutina «${ev.name}»${inTelegram ? " (responde en Telegram)" : ""}`,
+        );
         break;
-      case "routineFinished":
-        if (!chat.routine || chat.routine.id === ev.id) chat.routine = null;
-        if (ev.ok) this.toast("ok", `${chat.agentName} terminó la rutina «${ev.name}»: el resultado está en el chat`);
+      }
+      case "routineFinished": {
+        const where = this.channelOf(ev.id) === "telegram" ? "en Telegram" : "en el chat";
+        if (chat.routine?.id === ev.id) chat.routine = null;
+        if (ev.ok) this.toast("ok", `${chat.agentName} terminó la rutina «${ev.name}»: el resultado está ${where}`);
         else this.toast("error", `La rutina «${ev.name}» falló${ev.error ? `: ${ev.error}` : ""}`);
         chat.loadChat();
         this.refreshRoutines();
         break;
+      }
       case "securityScanChanged": {
         const prev = security.statusOf(ev.id);
         security.onChanged(ev.id, ev.status);
@@ -134,6 +194,11 @@ class AppStore {
         break;
       }
     }
+  }
+
+  /** Dónde responde una rutina (las desconocidas, en la app). */
+  private channelOf(id: string) {
+    return this.routines.find((r) => r.id === id)?.channel ?? "app";
   }
 
   /** Avisa al worker que se abrió la app, la primera vez que hay conexión. */
@@ -177,6 +242,9 @@ class AppStore {
     await this.refreshStatus();
     this.refreshRepos();
     this.refreshRoutines(true);
+    this.refreshTelegram();
+    this.refreshSkills();
+    tasks.refresh();
     security.resync();
     api.listJobs().then((j) => (this.jobs = j.filter((x) => x.state.type === "running"))).catch(() => {});
     if (this.view === "github") this.refreshRemote();
@@ -215,7 +283,7 @@ class AppStore {
     try {
       this.routines = await api.listRoutines();
       this.routinesError = null;
-      const running = this.routines.find((r) => r.lastRun && !r.lastRun.finishedAt);
+      const running = this.routines.find((r) => r.channel !== "telegram" && r.lastRun && !r.lastRun.finishedAt);
       if (running) chat.routine = { id: running.id, name: running.name };
       else if (sync) chat.routine = null;
     } catch (e) {
@@ -243,10 +311,58 @@ class AppStore {
     }
   }
 
+  /** Recarga el estado de Telegram; si se pide de nuevo, gana la última respuesta. */
+  async refreshTelegram() {
+    if (!this.settings?.workerUrl) return;
+    const seq = ++this.telegramSeq;
+    try {
+      const st = await api.telegramStatus();
+      if (seq !== this.telegramSeq) return;
+      this.telegram = st;
+      this.telegramError = null;
+    } catch (e) {
+      if (seq !== this.telegramSeq) return;
+      this.telegramError = errorMessage(e);
+    }
+  }
+
+  /** Recarga las skills; si se pide de nuevo, gana la última respuesta. */
+  async refreshSkills() {
+    if (!this.settings?.workerUrl) return;
+    const seq = ++this.skillsSeq;
+    try {
+      const list = await api.listSkills();
+      if (seq !== this.skillsSeq) return;
+      this.skills = list;
+      this.skillsError = null;
+    } catch (e) {
+      if (seq !== this.skillsSeq) return;
+      this.skillsError = errorMessage(e);
+    }
+  }
+
+  /** Marca como vistas las skills hasta ahora (lo que hizo el agente deja de ser "nuevo"). */
+  markSkillsSeen() {
+    const now = Math.floor(Date.now() / 1000);
+    const latest = Math.max(now, ...(this.skills ?? []).map((s) => s.updatedAt));
+    this.skillsSeenAt = latest;
+    try {
+      localStorage.setItem(SKILLS_SEEN_KEY, String(latest));
+    } catch {
+      /* sin almacenamiento: sólo dura esta sesión */
+    }
+  }
+
   /** Abre Ajustes en una sección (o en la grilla de accesos rápidos). */
   openSettings(tab: SettingsTab | null = null) {
     this.settingsTab = tab;
     this.view = "settings";
+  }
+
+  /** Abre una tarea en la vista de Tareas. */
+  openTask(id: string) {
+    tasks.select(id);
+    this.view = "tasks";
   }
 
   /** Pide el estado del aislamiento; si se pide de nuevo, gana la última respuesta. */

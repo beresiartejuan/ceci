@@ -72,11 +72,9 @@
     if (saved && !form) form = { ...saved };
   });
 
-  // El aislamiento se guarda aparte (Ajustes → Aislamiento y límites): no cuenta acá.
-  const withoutSandbox = ({ sandbox: _, ...rest }: ToolSettings) => rest;
-  let dirty = $derived(
-    !!form && !!saved && JSON.stringify(withoutSandbox(form)) !== JSON.stringify(withoutSandbox(saved)),
-  );
+  // El aislamiento, la búsqueda web y las tareas se guardan aparte (en sus secciones): no cuentan acá.
+  const own = ({ sandbox: _s, web: _w, tasks: _t, ...rest }: ToolSettings) => rest;
+  let dirty = $derived(!!form && !!saved && JSON.stringify(own(form)) !== JSON.stringify(own(saved)));
   let sandbox = $derived(saved?.sandbox);
   let providers = $derived(chat.settings?.providers ?? []);
 
@@ -88,6 +86,8 @@
         api.aiSetTools({
           ...form!,
           sandbox: saved!.sandbox,
+          web: saved!.web,
+          tasks: saved!.tasks,
           decisionProviderId: form!.decisionProviderId || null,
           decisionModel: form!.decisionModel?.trim() || null,
           defaultCwd: form!.defaultCwd?.trim() || null,

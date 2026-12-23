@@ -82,7 +82,38 @@ pub enum Profile {
     /// para poder revisarlos, y sin acceso al socket de Docker (que equivale
     /// a root).
     Inspect,
+    /// Una tarea delegada a otro agente (pi), que no tiene juez propio: el
+    /// sistema y el HOME en sólo lectura salvo las carpetas de la tarea,
+    /// procesos propios y sin credenciales a la vista (SSH, GitHub, GPG,
+    /// nube, navegadores, la config y los datos de ceci, el socket de Docker).
+    Delegate,
 }
+
+/// Carpetas del HOME con credenciales que no ve una tarea delegada.
+const DELEGATE_HIDDEN_DIRS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".config/gh",
+    ".config/ceci",
+    ".local/share/ceci",
+    ".aws",
+    ".azure",
+    ".config/gcloud",
+    ".docker",
+    ".kube",
+    ".password-store",
+    ".local/share/keyrings",
+    ".mozilla",
+    ".config/google-chrome",
+    ".config/chromium",
+    ".config/BraveSoftware",
+    ".claude",
+    ".pi",
+];
+
+/// Archivos del HOME con credenciales que no ve una tarea delegada.
+const DELEGATE_HIDDEN_FILES: &[&str] =
+    &[".git-credentials", ".netrc", ".pgpass", ".npmrc", ".pypirc", ".claude.json", ".bash_history", ".zsh_history"];
 
 /// Programa y argumentos para correr `bash -c command` con la config dada.
 #[cfg(test)]
@@ -92,6 +123,18 @@ pub fn argv(settings: &SandboxSettings, command: &str, cwd: &Path) -> Result<Vec
 
 /// Como [`argv`], con un perfil de aislamiento.
 pub fn argv_for(settings: &SandboxSettings, profile: Profile, command: &str, cwd: &Path) -> Result<Vec<OsString>> {
+    argv_program(settings, profile, &[], &["bash".into(), "-c".into(), command.into()], cwd)
+}
+
+/// Corre `program` (programa y argumentos) aislado. `writable`: carpetas con
+/// escritura del perfil [`Profile::Delegate`] (se ignora en los otros).
+pub fn argv_program(
+    settings: &SandboxSettings,
+    profile: Profile,
+    writable: &[PathBuf],
+    program: &[OsString],
+    cwd: &Path,
+) -> Result<Vec<OsString>> {
     let mut argv: Vec<OsString> = Vec::new();
     if settings.limits {
         let systemd_run = systemd_run_path().ok_or_else(|| {
@@ -127,14 +170,14 @@ pub fn argv_for(settings: &SandboxSettings, profile: Profile, command: &str, cwd
             )
         })?;
         argv.push(bwrap.into());
-        argv.extend(bwrap_args(settings, profile, cwd)?);
+        argv.extend(bwrap_args(settings, profile, writable, cwd)?);
         argv.push("--".into());
     }
-    argv.extend(["bash".into(), "-c".into(), command.into()]);
+    argv.extend(program.iter().cloned());
     Ok(argv)
 }
 
-fn bwrap_args(settings: &SandboxSettings, profile: Profile, cwd: &Path) -> Result<Vec<OsString>> {
+fn bwrap_args(settings: &SandboxSettings, profile: Profile, writable: &[PathBuf], cwd: &Path) -> Result<Vec<OsString>> {
     let home = dirs::home_dir().ok_or_else(|| anyhow!("no se encontró el HOME del worker"))?;
     let mut a: Vec<OsString> = Vec::new();
     let mut push = |items: &[&dyn AsRef<std::ffi::OsStr>]| a.extend(items.iter().map(|i| i.as_ref().to_os_string()));
@@ -147,6 +190,33 @@ fn bwrap_args(settings: &SandboxSettings, profile: Profile, cwd: &Path) -> Resul
             if Path::new(sock).exists() {
                 push(&[&"--ro-bind", &"/dev/null", &sock]);
             }
+        }
+    } else if profile == Profile::Delegate {
+        push(&[&"--dev", &"/dev", &"--tmpfs", &"/dev/shm", &"--proc", &"/proc", &"--tmpfs", &"/tmp"]);
+        let config = crate::config::config_dir();
+        if config.is_dir() {
+            push(&[&"--tmpfs", &config]);
+        }
+        for d in DELEGATE_HIDDEN_DIRS {
+            let p = home.join(d);
+            if p.is_dir() {
+                push(&[&"--tmpfs", &p]);
+            }
+        }
+        for f in DELEGATE_HIDDEN_FILES {
+            let p = home.join(f);
+            if p.is_file() {
+                push(&[&"--ro-bind", &"/dev/null", &p]);
+            }
+        }
+        for sock in ["/run/docker.sock", "/run/podman/podman.sock"] {
+            if Path::new(sock).exists() {
+                push(&[&"--ro-bind", &"/dev/null", &sock]);
+            }
+        }
+        // Después de ocultar: las carpetas de la tarea (aunque estén adentro de una oculta).
+        for w in writable {
+            push(&[&"--bind", &w, &w]);
         }
     } else {
         push(&[&"--dev", &"/dev", &"--tmpfs", &"/dev/shm", &"--proc", &"/proc", &"--tmpfs", &"/tmp"]);
@@ -166,12 +236,14 @@ fn bwrap_args(settings: &SandboxSettings, profile: Profile, cwd: &Path) -> Resul
         }
     }
     // Las claves de ceci no se ven desde adentro.
-    for hidden in [crate::config::config_dir(), home.join(".config/ceci")] {
-        if hidden.is_dir() {
-            push(&[&"--tmpfs", &hidden]);
+    if profile != Profile::Delegate {
+        for hidden in [crate::config::config_dir(), home.join(".config/ceci")] {
+            if hidden.is_dir() {
+                push(&[&"--tmpfs", &hidden]);
+            }
         }
     }
-    if profile == Profile::Agent {
+    if profile != Profile::Inspect {
         push(&[&"--unshare-pid"]);
     }
     push(&[&"--unshare-ipc", &"--die-with-parent", &"--new-session", &"--chdir", &cwd]);
@@ -234,7 +306,10 @@ fn write_file(dir: &Path, name: &str, content: &str) -> Result<PathBuf> {
     if std::fs::read_to_string(&path).is_ok_and(|c| c == content) {
         return Ok(path);
     }
-    let tmp = dir.join(format!(".{name}.{}", crate::chats::new_id()));
+    // Único aunque dos hilos escriban en el mismo instante.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{seq}", std::process::id()));
     std::fs::write(&tmp, content)?;
     std::fs::rename(&tmp, &path)?;
     Ok(path)
@@ -361,6 +436,33 @@ mod tests {
         assert!(!joined.contains("--unshare-pid"));
         assert!(!joined.contains("--proc /proc"));
         assert!(joined.contains("--tmpfs /tmp"));
+    }
+
+    #[test]
+    fn delegate_profile_only_writes_task_dirs_and_hides_credentials() {
+        let Some(_) = bwrap_path() else { return };
+        let home = dirs::home_dir().unwrap();
+        let task_dir = std::env::temp_dir();
+        let argv = argv_program(
+            &settings(true, false),
+            Profile::Delegate,
+            std::slice::from_ref(&task_dir),
+            &["pi".into(), "--mode".into(), "json".into()],
+            &task_dir,
+        )
+        .unwrap();
+        let joined = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        assert!(joined.contains("--ro-bind / /"));
+        assert!(
+            !joined.contains(&format!("--bind {} {} ", home.display(), home.display())),
+            "el HOME no tiene escritura"
+        );
+        assert!(joined.contains(&format!("--bind {} {}", task_dir.display(), task_dir.display())));
+        assert!(joined.contains("--unshare-pid"));
+        if home.join(".ssh").is_dir() {
+            assert!(joined.contains(&format!("--tmpfs {}", home.join(".ssh").display())));
+        }
+        assert!(joined.ends_with("-- pi --mode json"));
     }
 
     #[test]

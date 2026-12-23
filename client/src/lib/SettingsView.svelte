@@ -14,6 +14,11 @@
   import AiProviders from "./AiProviders.svelte";
   import AiTools from "./AiTools.svelte";
   import AiSandbox from "./AiSandbox.svelte";
+  import AiWeb from "./AiWeb.svelte";
+  import AiSkills from "./AiSkills.svelte";
+  import SettingsTelegram from "./SettingsTelegram.svelte";
+  import AiTasks from "./AiTasks.svelte";
+  import { tasks as taskStore } from "./tasks.svelte";
   import { QUAD9_DNS } from "./types";
 
   type Level = "ok" | "warn" | "off";
@@ -28,11 +33,13 @@
   }
 
   const GROUPS: { title: string; ids: SettingsTab[] }[] = [
-    { title: "Conexión", ids: ["worker", "repos", "github"] },
-    { title: "Inteligencia artificial", ids: ["providers", "agent", "memory", "tools", "sandbox"] },
+    { title: "Conexión", ids: ["worker", "repos", "github", "telegram"] },
+    { title: "Inteligencia artificial", ids: ["providers", "agent", "memory", "skills", "tools", "web", "tasks", "sandbox"] },
   ];
   const ORDER = GROUPS.flatMap((g) => g.ids);
   const LEVEL_TEXT: Record<Level, string> = { ok: "Listo", warn: "Necesita atención", off: "Desactivado o sin datos" };
+
+  const WEB_PROVIDERS: Record<string, string> = { duckDuckGo: "DuckDuckGo", brave: "Brave Search", tavily: "Tavily" };
 
   const kTokens = (n: number) => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
 
@@ -59,11 +66,46 @@
       else Object.assign(github, { summary: "Sin sesión", level: "warn" });
     }
 
+    const telegram: Tile = { icon: "send", title: "Telegram", summary: "Sin conexión", level: "off" };
+    const tg = app.telegram;
+    if (app.connected && tg) {
+      if (!tg.hasToken) telegram.summary = "Sin configurar";
+      else if (tg.error) Object.assign(telegram, { summary: `Desconectado: ${tg.error}`, level: "warn" });
+      else if (!tg.paired)
+        Object.assign(telegram, {
+          summary: tg.pairing ? "Esperando el código de vinculación…" : "Falta vincular tu cuenta",
+          level: "warn",
+        });
+      else {
+        const who = `Vinculado con ${tg.pairedName ?? "tu cuenta"}`;
+        if (!tg.settings.enabled) telegram.summary = `${who} · desactivado`;
+        else if (tg.connected) Object.assign(telegram, { summary: who, level: "ok" });
+        else telegram.summary = `${who} · conectando…`;
+      }
+    } else if (app.connected) telegram.summary = "Cargando…";
+
     const providers: Tile = { icon: "key", title: "Proveedores de IA", ...noAi };
     const agent: Tile = { icon: "sparkles", title: "Agente principal", ...noAi };
     const memory: Tile = { icon: "brain", title: "Memoria", ...noAi };
     const tools: Tile = { icon: "terminal", title: "Comandos de la IA", ...noAi };
+    const skills: Tile = { icon: "book", title: "Skills", ...noAi };
+    if (app.skills) {
+      const list = app.skills;
+      const seen = app.skillsSeenAt;
+      const fresh = list.filter((x) => x.createdBy === "agent" && x.createdAt > seen).length;
+      const edited = list.filter(
+        (x) => x.updatedBy === "agent" && x.updatedAt > seen && !(x.createdBy === "agent" && x.createdAt > seen),
+      ).length;
+      const off = list.filter((x) => !x.enabled).length;
+      const parts = [list.length ? `${list.length} ${list.length === 1 ? "skill" : "skills"}` : "Ninguna todavía"];
+      if (fresh) parts.push(`${fresh} ${fresh === 1 ? "nueva" : "nuevas"} del agente`);
+      if (edited) parts.push(`${edited} ${edited === 1 ? "editada" : "editadas"} por el agente`);
+      if (off && !fresh && !edited) parts.push(`${off} ${off === 1 ? "desactivada" : "desactivadas"}`);
+      Object.assign(skills, { summary: parts.join(" · "), level: list.length - off > 0 ? "ok" : "off" });
+    } else if (app.skillsError && app.connected) Object.assign(skills, { summary: app.skillsError, level: "warn" });
+    const web: Tile = { icon: "globe", title: "Búsqueda web", ...noAi };
     const sandbox: Tile = { icon: "shield", title: "Aislamiento y límites", ...noAi };
+    const tasks: Tile = { icon: "layers", title: "Tareas y pi", ...noAi };
 
     if (ai) {
       const n = ai.providers.length;
@@ -76,7 +118,9 @@
         });
 
       Object.assign(agent, {
-        summary: `${ai.agent.name || "Ceci"} · ${kTokens(ai.agent.contextLimit)} tokens de contexto`,
+        summary: ai.agent.model
+          ? `${ai.agent.name || "Ceci"} · ${ai.agent.model}`
+          : `${ai.agent.name || "Ceci"} · ${kTokens(ai.agent.contextLimit)} tokens de contexto`,
         level: "ok",
       });
 
@@ -89,6 +133,30 @@
       const t = ai.tools;
       if (t.enabled) Object.assign(tools, { summary: `Activados · confianza ${t.trustLevel}`, level: "ok" });
       else Object.assign(tools, { summary: "Desactivados", level: "off" });
+
+      const w = t.web;
+      if (w) {
+        const name = WEB_PROVIDERS[w.provider] ?? w.provider;
+        if (!w.enabled) Object.assign(web, { summary: "Desactivada", level: "off" });
+        else if (w.provider !== "duckDuckGo" && !w.hasKey)
+          Object.assign(web, { summary: `${name} · sin clave`, level: "warn", note: "Falta la clave" });
+        else Object.assign(web, { summary: `Activada · ${name}`, level: "ok" });
+      }
+
+      const ts = t.tasks;
+      if (ts) {
+        const pi = taskStore.pi;
+        if (!ts.enabled) Object.assign(tasks, { summary: "Desactivadas para el agente", level: "off" });
+        else {
+          const parts = ["Activadas"];
+          if (ts.piModel) parts.push(ts.piModel);
+          else if (pi?.version) parts.push(`pi ${pi.version}`);
+          Object.assign(tasks, { summary: parts.join(" · "), level: "ok" });
+        }
+        if (pi && !pi.installed) Object.assign(tasks, { level: ts.enabled ? "warn" : "off", note: "Falta pi" });
+        else if (pi && !pi.ready) Object.assign(tasks, { level: ts.enabled ? "warn" : "off", note: "pi no está listo" });
+        if (taskStore.running) tasks.summary += ` · ${taskStore.running} corriendo`;
+      }
 
       const sb = t.sandbox;
       if (sb) {
@@ -108,7 +176,7 @@
       }
     }
 
-    return { worker, repos, github, providers, agent, memory, tools, sandbox };
+    return { worker, repos, github, telegram, providers, agent, memory, skills, tools, web, tasks, sandbox };
   });
 
   // Estado del aislamiento para su tarjeta (la sección lo prueba sola al abrirse).
@@ -116,6 +184,14 @@
     if (app.connected)
       untrack(() => {
         if (!app.sandbox && !app.sandboxLoading && app.settingsTab !== "sandbox") app.refreshSandbox();
+      });
+  });
+
+  // Estado de pi para su tarjeta.
+  $effect(() => {
+    if (app.connected)
+      untrack(() => {
+        if (!taskStore.pi && !taskStore.piLoading && app.settingsTab !== "tasks") taskStore.refreshPi();
       });
   });
 
@@ -182,14 +258,22 @@
         <SettingsRepos />
       {:else if tab === "github"}
         <SettingsGithub />
+      {:else if tab === "telegram"}
+        <SettingsTelegram />
       {:else if tab === "providers"}
         <AiProviders />
       {:else if tab === "agent"}
         <AiAgent />
       {:else if tab === "memory"}
         <AiMemory />
+      {:else if tab === "skills"}
+        <AiSkills />
       {:else if tab === "tools"}
         <AiTools />
+      {:else if tab === "web"}
+        <AiWeb />
+      {:else if tab === "tasks"}
+        <AiTasks />
       {:else}
         <AiSandbox />
       {/if}

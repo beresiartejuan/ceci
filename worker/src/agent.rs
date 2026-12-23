@@ -9,15 +9,16 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use ceci_protocol::{
-    AgentProfile, ChatMessage, ChatRole, ChatStreamEvent, CommandResult, ContextInfo, Conversation, DEFAULT_AGENT_NAME,
-    DecisionBy, MemoryHit, MemorySettings, MemorySource, ToolCallRecord, ToolDecision, ToolSettings,
+    AgentProfile, Channel, ChatMessage, ChatRole, ChatStreamEvent, CommandResult, ContextInfo, Conversation,
+    DEFAULT_AGENT_NAME, DecisionBy, MemoryHit, MemorySettings, MemorySource, ToolCallRecord, ToolDecision,
+    ToolSettings, WebSearchProvider,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 
 use crate::config::ProviderConfig;
-use crate::{ai, chats, context, decisions, exec, memory, routines, screen};
+use crate::{ai, chats, context, conversations, decisions, exec, memory, routines, screen, skills, web};
 
 /// Pasos máximos (llamadas al modelo) por respuesta.
 const MAX_STEPS: usize = 25;
@@ -44,6 +45,39 @@ pub struct Turn {
     pub memory: Option<MemoryCtx>,
     /// Rutinas, para las herramientas que las manejan.
     pub routines: routines::Routines,
+    /// Mini skills (siempre disponibles, como las rutinas).
+    pub skills: skills::Skills,
+    /// Puede lanzar tareas en segundo plano.
+    pub tasks: bool,
+    /// Estado del worker, para las herramientas que lo necesitan (tareas).
+    pub app: crate::state::AppState,
+    /// Por dónde se habla: define el archivo de la conversación y el canal
+    /// por defecto de las rutinas que se creen.
+    pub channel: Channel,
+    /// Búsqueda web (si está activada).
+    pub web: Option<WebCtx>,
+    /// El servidor cuenta como ocupado mientras dura la respuesta.
+    pub _busy: Option<crate::activity::Busy>,
+}
+
+pub struct WebCtx {
+    pub provider: WebSearchProvider,
+    pub key: Option<String>,
+}
+
+/// Lo que entra en el mensaje de sistema además del perfil.
+pub struct PromptParts<'a> {
+    /// Comandos habilitados en este turno.
+    pub tools: Option<&'a ToolSettings>,
+    pub memory: bool,
+    pub web: bool,
+    /// Tareas en segundo plano.
+    pub tasks: bool,
+    pub channel: Channel,
+    /// Qué son las skills y su índice.
+    pub skills: String,
+    /// Lo último de los otros canales.
+    pub others: Option<String>,
 }
 
 pub struct MemoryCtx {
@@ -54,7 +88,8 @@ pub struct MemoryCtx {
 
 /// Mensaje de sistema del agente principal: nombre, perfil y, si puede
 /// ejecutar comandos, las instrucciones de la herramienta.
-pub fn system_prompt(agent: &AgentProfile, tools: Option<&ToolSettings>, memory: bool) -> String {
+pub fn system_prompt(agent: &AgentProfile, parts: &PromptParts) -> String {
+    let PromptParts { tools, memory, web, channel, .. } = *parts;
     let name = Some(agent.name.trim()).filter(|n| !n.is_empty()).unwrap_or(DEFAULT_AGENT_NAME);
     let mut out = format!(
         "Sos {name}, el agente principal de Ceci: una app personal que administra una máquina worker \
@@ -71,12 +106,33 @@ pub fn system_prompt(agent: &AgentProfile, tools: Option<&ToolSettings>, memory:
         out.push_str("\n\n");
         out.push_str(&tools_system_prompt(t));
     }
+    if web {
+        out.push_str("\n\n");
+        out.push_str(WEB_PROMPT);
+    }
     if memory {
         out.push_str("\n\n");
         out.push_str(MEMORY_PROMPT);
     }
     out.push_str("\n\n");
     out.push_str(ROUTINES_PROMPT);
+    if parts.tasks {
+        out.push_str("\n\n");
+        out.push_str(crate::delegate::PROMPT);
+    }
+    if !parts.skills.trim().is_empty() {
+        out.push_str("\n\n");
+        out.push_str(parts.skills.trim());
+    }
+    out.push_str("\n\n");
+    out.push_str(match channel {
+        Channel::App => APP_PROMPT,
+        Channel::Telegram => TELEGRAM_PROMPT,
+    });
+    if let Some(others) = &parts.others {
+        out.push_str("\n\n");
+        out.push_str(others);
+    }
     out.push_str("\n\n");
     out.push_str(&now_line());
     out
@@ -92,11 +148,28 @@ fn now_line() -> String {
 
 const ROUTINES_PROMPT: &str = "Podés programar tareas para hacer solo (rutinas) con `create_routine`: por horario \
     (cron de 5 campos, hora local del servidor), una vez en una fecha y hora, o con un evento de ceci \
-    (al arrancar el servidor, al abrir la app, la primera vez que se abre la app en el día, o justo antes de \
-    apagar el servidor desde la app). Cuando una se dispara, te llega su tarea como mensaje en este chat y la \
-    hacés sin que nadie apruebe nada; el usuario ve el resultado después. Escribí la tarea como una instrucción \
+    (al prender la máquina, al arrancar el worker, al abrir la app, la primera vez que se abre la app en el día, \
+    o justo antes de apagar el servidor desde la app). Cada rutina corre en un canal: el chat de la app o \
+    Telegram (si el usuario lo vinculó); por defecto, el canal donde estás hablando. Cuando una se dispara, te \
+    llega su tarea como mensaje en esa conversación y la hacés sin que nadie apruebe nada; el usuario ve el \
+    resultado después. Escribí la tarea como una instrucción \
     autocontenida para vos mismo en el futuro y confirmale al usuario qué programaste y cuándo corre. Con \
     `list_routines`, `update_routine` y `delete_routine` las ves, pausás, cambiás o borrás.";
+
+const WEB_PROMPT: &str = "Podés buscar en internet con `web_search` y leer una página con `read_page`: \
+    usalos para datos actuales, documentación o cosas que no sabés seguro, y citá de dónde sacaste la información \
+    (con el link). Preferí estas herramientas a `curl` para buscar o leer páginas.";
+
+const APP_PROMPT: &str = "Ahora estás hablando con el usuario por el chat de la app de escritorio. También \
+    hablás con él por Telegram (si lo vinculó): es una conversación aparte, pero sos el mismo agente, con la misma \
+    memoria, rutinas y skills.";
+
+const TELEGRAM_PROMPT: &str = "Ahora estás hablando con el usuario por Telegram, desde su teléfono. También hablás \
+    con él por el chat de la app de escritorio: es una conversación aparte, pero sos el mismo agente, con las mismas \
+    herramientas, memoria, rutinas y skills. Respondé corto y fácil de leer en el celular: párrafos breves, listas \
+    cortas, sin tablas anchas, y bloques de código sólo cuando hagan falta. Si algo largo conviene verlo en la \
+    compu, resumí lo importante y decilo. Desde Telegram no se puede apagar el servidor (necesita la contraseña de \
+    sudo): si lo pide, explicale que lo haga desde la app.";
 
 /// Personalidad base del agente principal: servicial y con iniciativa.
 const PERSONALITY_PROMPT: &str = "Tu forma de ser: servicial, con iniciativa y de confianza, como alguien que \
@@ -145,16 +218,16 @@ async fn send(tx: &mpsc::Sender<ChatStreamEvent>, ev: ChatStreamEvent) -> bool {
     tx.send(ev).await.is_ok()
 }
 
-fn save(conv: &Conversation) {
-    if let Err(e) = chats::save(conv) {
-        tracing::warn!("no se pudo guardar el chat: {e:#}");
+fn save(channel: Channel, conv: &Conversation) {
+    if let Err(e) = conversations::save(channel, conv) {
+        tracing::warn!("no se pudo guardar la conversación: {e:#}");
     }
 }
 
 fn persist(turn: &mut Turn, message: &ChatMessage) {
     turn.conv.messages.push(message.clone());
     turn.conv.updated_at = chats::now();
-    save(&turn.conv);
+    save(turn.channel, &turn.conv);
 }
 
 /// Respuesta del asistente firmada con el proveedor y modelo del turno.
@@ -168,10 +241,17 @@ fn assistant(turn: &Turn, content: String) -> ChatMessage {
 
 /// Definiciones de herramientas (formato OpenAI) según lo habilitado. Las
 /// de rutinas están siempre.
-pub fn tool_defs(commands: bool, memory: bool) -> Option<Value> {
+pub fn tool_defs(commands: bool, memory: bool, web: bool, tasks: bool) -> Option<Value> {
     let mut defs = ai::routine_tools().as_array().cloned().unwrap_or_default();
+    defs.extend(skills::tools().as_array().cloned().unwrap_or_default());
     if commands {
         defs.extend(ai::run_command_tool().as_array().cloned().unwrap_or_default());
+    }
+    if web {
+        defs.extend(web::tools().as_array().cloned().unwrap_or_default());
+    }
+    if tasks {
+        defs.extend(crate::delegate::tools().as_array().cloned().unwrap_or_default());
     }
     if memory {
         defs.extend(ai::memory_tools().as_array().cloned().unwrap_or_default());
@@ -202,7 +282,7 @@ async fn prepare(turn: &mut Turn, tools: Option<&Value>, tx: &mpsc::Sender<ChatS
             .await
         {
             Ok(Some(index)) => {
-                save(&turn.conv);
+                save(turn.channel, &turn.conv);
                 let message = turn.conv.messages[index].clone();
                 if let Some(c) = &message.compaction {
                     tracing::info!(
@@ -302,7 +382,7 @@ async fn auto_recall(turn: &mut Turn, tx: &mpsc::Sender<ChatStreamEvent>) -> Vec
 pub async fn run(mut turn: Turn, tx: mpsc::Sender<ChatStreamEvent>) {
     // Se adjuntan al primer mensaje que se guarde en esta respuesta.
     let mut recalled = auto_recall(&mut turn, &tx).await;
-    let tools = tool_defs(turn.tools.is_some(), turn.memory.is_some());
+    let tools = tool_defs(turn.tools.is_some(), turn.memory.is_some(), turn.web.is_some(), turn.tasks);
     for _ in 0..MAX_STEPS {
         let messages = prepare(&mut turn, tools.as_ref(), &tx).await;
         let mut step = Step { content: String::new(), reasoning: String::new(), calls: Default::default() };
@@ -459,6 +539,15 @@ async fn handle_call(turn: &Turn, plan: &str, call: &mut ToolCallRecord, tx: &mp
     if matches!(call.name.as_str(), "create_routine" | "list_routines" | "update_routine" | "delete_routine") {
         return routine_call(turn, call, tx).await;
     }
+    if matches!(call.name.as_str(), "web_search" | "read_page") {
+        return web_call(turn, call, tx).await;
+    }
+    if skills::TOOL_NAMES.contains(&call.name.as_str()) {
+        return skill_call(turn, call, tx).await;
+    }
+    if crate::delegate::TOOL_NAMES.contains(&call.name.as_str()) {
+        return task_call(turn, plan, call, tx).await;
+    }
     let settings = match (call.name.as_str(), turn.tools.as_ref()) {
         ("run_command", Some(s)) => s,
         ("run_command", None) => {
@@ -582,6 +671,100 @@ async fn memory_call(turn: &Turn, call: &mut ToolCallRecord, tx: &mpsc::Sender<C
     send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
 }
 
+/// Búsqueda web y lectura de páginas: no ejecutan nada en el worker, así que
+/// no pasan por el juez (las páginas privadas o de la red local se rechazan).
+async fn web_call(turn: &Turn, call: &mut ToolCallRecord, tx: &mpsc::Sender<ChatStreamEvent>) {
+    let Some(ctx) = turn.web.as_ref() else {
+        deny(call, DecisionBy::Invalid, "la búsqueda web está desactivada");
+        send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
+        return;
+    };
+    let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+    call.decision = Some(ToolDecision {
+        approved: true,
+        by: DecisionBy::Auto,
+        reason: "herramienta web (sólo lectura)".into(),
+        rule: None,
+        flags: Vec::new(),
+        risk: None,
+    });
+    let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let output = if call.name == "web_search" {
+        match text("query") {
+            None => Err(anyhow!("falta la búsqueda (argumento `query`)")),
+            Some(q) => {
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(6).clamp(1, 10) as usize;
+                web::search(&turn.http, ctx.provider, ctx.key.as_deref(), q, limit)
+                    .await
+                    .map(|r| web::format_results(q, &r))
+            }
+        }
+    } else {
+        match text("url") {
+            None => Err(anyhow!("falta la dirección (argumento `url`)")),
+            Some(u) => web::read_page(&turn.http, u, 12_000).await.map(|p| web::format_page(&p)),
+        }
+    };
+    call.output = Some(output.unwrap_or_else(|e| format!("Error: {e:#}")));
+    send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
+}
+
+/// Tareas en segundo plano: lanzar una pasa por la lista de vigilancia y el
+/// juez (en `delegate`); ver, listar o cancelar no toca nada.
+async fn task_call(turn: &Turn, plan: &str, call: &mut ToolCallRecord, tx: &mpsc::Sender<ChatStreamEvent>) {
+    if !turn.tasks {
+        deny(call, DecisionBy::Invalid, "las tareas en segundo plano están desactivadas");
+        send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
+        return;
+    }
+    let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+    let launches = matches!(call.name.as_str(), "delegate_task" | "start_process");
+    if launches {
+        call.command = args
+            .get(if call.name == "delegate_task" { "prompt" } else { "command" })
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        call.cwd = args.get("cwd").and_then(Value::as_str).map(str::to_string);
+        call.decision = Some(ToolDecision {
+            approved: false,
+            by: DecisionBy::Pending,
+            reason: "evaluando…".into(),
+            rule: None,
+            flags: Vec::new(),
+            risk: None,
+        });
+        send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
+    }
+    let context = judge_context(&turn.conv, plan);
+    let (output, decision) = crate::delegate::call(&turn.app, &call.name, &args, turn.channel, context).await;
+    call.decision = Some(decision.unwrap_or(ToolDecision {
+        approved: true,
+        by: DecisionBy::Auto,
+        reason: "herramienta de tareas".into(),
+        rule: None,
+        flags: Vec::new(),
+        risk: None,
+    }));
+    call.output = Some(output);
+    send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
+}
+
+/// Herramientas de skills: textos del agente, no tocan el sistema.
+async fn skill_call(turn: &Turn, call: &mut ToolCallRecord, tx: &mpsc::Sender<ChatStreamEvent>) {
+    let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+    call.decision = Some(ToolDecision {
+        approved: true,
+        by: DecisionBy::Auto,
+        reason: "herramienta de skills".into(),
+        rule: None,
+        flags: Vec::new(),
+        risk: None,
+    });
+    let output = skills::call(&turn.skills, &call.name, &args).unwrap_or_else(|e| format!("Error: {e:#}"));
+    call.output = Some(output);
+    send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
+}
+
 /// Herramientas de rutinas: no tocan el sistema (lo que hagan después pasa
 /// por la lista de vigilancia y el juez), así que no se evalúan.
 async fn routine_call(turn: &Turn, call: &mut ToolCallRecord, tx: &mpsc::Sender<ChatStreamEvent>) {
@@ -594,7 +777,8 @@ async fn routine_call(turn: &Turn, call: &mut ToolCallRecord, tx: &mpsc::Sender<
         flags: Vec::new(),
         risk: None,
     });
-    let output = routine_tool(&turn.routines, &call.name, &args).unwrap_or_else(|e| format!("Error: {e:#}"));
+    let output =
+        routine_tool(&turn.routines, &call.name, &args, turn.channel).unwrap_or_else(|e| format!("Error: {e:#}"));
     call.output = Some(output);
     send(tx, ChatStreamEvent::ToolCall { call: call.clone() }).await;
 }
@@ -613,6 +797,9 @@ fn routine_line(r: &ceci_protocol::Routine) -> String {
         routines::describe(&r.trigger),
         if r.enabled { "activa" } else { "pausada" }
     );
+    if r.channel == Channel::Telegram {
+        line.push_str(" — responde por Telegram");
+    }
     if let Some(n) = r.next_run {
         line.push_str(&format!(" — próxima: {}", when(n)));
     }
@@ -651,9 +838,16 @@ fn trigger_arg(args: &Value) -> anyhow::Result<Option<ceci_protocol::RoutineTrig
     }
 }
 
-fn routine_tool(store: &routines::Routines, name: &str, args: &Value) -> anyhow::Result<String> {
+fn routine_tool(store: &routines::Routines, name: &str, args: &Value, here: Channel) -> anyhow::Result<String> {
     use ceci_protocol::{RoutineInput, RoutineOrigin};
     let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let channel = match text("channel") {
+        None => None,
+        Some(c) => Some(
+            serde_json::from_value::<Channel>(Value::String(c.to_string()))
+                .map_err(|_| anyhow!("canal desconocido: {c} (app o telegram)"))?,
+        ),
+    };
     match name {
         "create_routine" => {
             let trigger = trigger_arg(args)?.ok_or_else(|| anyhow!("falta cuándo corre: cron, at o event"))?;
@@ -662,6 +856,7 @@ fn routine_tool(store: &routines::Routines, name: &str, args: &Value) -> anyhow:
                 task: text("task").unwrap_or_default().to_string(),
                 trigger,
                 enabled: true,
+                channel: channel.unwrap_or(here),
             };
             let r = store.create(input, RoutineOrigin::Agent)?;
             Ok(format!("Routine created:\n{}", routine_line(&r)))
@@ -681,6 +876,7 @@ fn routine_tool(store: &routines::Routines, name: &str, args: &Value) -> anyhow:
                 task: text("task").map_or(current.task, str::to_string),
                 trigger: trigger_arg(args)?.unwrap_or(current.trigger),
                 enabled: args.get("enabled").and_then(Value::as_bool).unwrap_or(current.enabled),
+                channel: channel.unwrap_or(current.channel),
             };
             let r = store.update(id, input)?.ok_or_else(|| anyhow!("no existe la rutina [{id}]"))?;
             Ok(format!("Routine updated:\n{}", routine_line(&r)))

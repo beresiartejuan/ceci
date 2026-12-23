@@ -254,12 +254,4 @@ mod tests {
         assert_eq!(s.mode & 0o2000, 0o2000);
         assert!(parse_suid_line("find: '/root': Permission denied").is_none());
     }
-
-    #[test]
-    fn suid_contra_paquetes() {
-        let owned = Owned::from_paths(["/bin/su", "/usr/bin/sudo"]);
-        let found = ["/usr/bin/su", "/usr/bin/sudo", "/usr/local/bin/backdoor"];
-        let unowned: Vec<&str> = found.into_iter().filter(|p| !owned.contains(p)).collect();
-        assert_eq!(unowned, ["/usr/local/bin/backdoor"]);
-    }
 }

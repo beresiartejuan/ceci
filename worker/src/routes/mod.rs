@@ -8,7 +8,10 @@ pub mod memory;
 mod repos;
 mod routines;
 mod security;
+mod skills;
 mod system;
+mod tasks;
+mod telegram;
 
 use axum::Router;
 
@@ -25,5 +28,9 @@ pub fn router(state: AppState) -> Router {
         .merge(memory::router())
         .merge(routines::router())
         .merge(security::router())
+        .merge(skills::router())
+        .merge(telegram::router())
+        .merge(tasks::router())
+        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::activity::track))
         .with_state(state)
 }

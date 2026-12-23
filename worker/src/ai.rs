@@ -252,7 +252,8 @@ pub fn routine_tools() -> Value {
     let trigger_props = json!({
         "cron": { "type": "string", "description": "Recurring schedule: 5-field cron (minute hour day-of-month month day-of-week) in the server's local time. E.g. \"0 9 * * 1-5\" = weekdays at 09:00." },
         "at": { "type": "string", "description": "Run once at this local date and time, format \"YYYY-MM-DD HH:MM\"." },
-        "event": { "type": "string", "enum": ["workerStarted", "appOpened", "firstOpenOfDay", "powerOff"], "description": "Run when this event happens: workerStarted = the server boots; appOpened = the desktop app opens; firstOpenOfDay = the app opens for the first time that day; powerOff = right before the server is powered off from the app." }
+        "event": { "type": "string", "enum": ["systemBoot", "workerStarted", "appOpened", "firstOpenOfDay", "powerOff"], "description": "Run when this event happens: systemBoot = the server machine is turned on (boots); workerStarted = the ceci worker starts (on boot and also when only the worker restarts); appOpened = the desktop app opens; firstOpenOfDay = the app opens for the first time that day; powerOff = right before the server is powered off from the app." },
+        "channel": { "type": "string", "enum": ["app", "telegram"], "description": "Where the routine runs and leaves its answer: the desktop app chat or the user's Telegram. Defaults to where you are talking now." }
     });
     let mut create_props = json!({
         "name": { "type": "string", "description": "Short name for the routine." },
@@ -272,7 +273,7 @@ pub fn routine_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "create_routine",
-                "description": "Schedule a task that you will do on your own later: recurring (cron), once at a date/time (at), or on a ceci event (event). Give exactly one of cron, at or event. It runs unattended in this chat.",
+                "description": "Schedule a task that you will do on your own later: recurring (cron), once at a date/time (at), or on a ceci event (event). Give exactly one of cron, at or event. It runs unattended in the chosen channel (by default, this conversation).",
                 "parameters": { "type": "object", "properties": create_props, "required": ["name", "task"] }
             }
         },
@@ -288,7 +289,7 @@ pub fn routine_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "update_routine",
-                "description": "Change a routine: pause/resume it (enabled), rename it, change its task or its trigger (one of cron, at or event). Only the given fields change.",
+                "description": "Change a routine: pause/resume it (enabled), rename it, change its task, its trigger (one of cron, at or event) or its channel. Only the given fields change.",
                 "parameters": { "type": "object", "properties": update_props, "required": ["id"] }
             }
         },
@@ -398,6 +399,15 @@ pub fn build_messages(system_prompt: Option<&str>, history: &[ChatMessage]) -> V
             ChatRole::User => "user",
             ChatRole::Assistant => "assistant",
         };
+        if m.task.is_some() {
+            let content = format!(
+                "[Aviso automático de ceci: terminó una tarea en segundo plano. No lo escribió el usuario: revisá el \
+                 resultado y contáselo.]\n\n{}",
+                m.content
+            );
+            out.push(json!({ "role": role, "content": content }));
+            continue;
+        }
         if let Some(r) = &m.routine {
             let content = format!(
                 "[Rutina automática «{}» ({}). No la escribió el usuario ahora: hacé la tarea sin esperar \

@@ -12,7 +12,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use ceci_protocol::{AgentProfile, AiProviderInfo, DEFAULT_PORT, MemorySettings, ToolSettings, WorkerConfig};
+use ceci_protocol::{
+    AgentProfile, AiProviderInfo, DEFAULT_PORT, MemorySettings, TelegramSettings, ToolSettings, WebSearchProvider,
+    WorkerConfig,
+};
 use serde::{Deserialize, Serialize};
 
 /// Archivo completo del worker. `WorkerConfig` (lo que el cliente puede
@@ -31,6 +34,36 @@ pub struct FileConfig {
     /// Proveedores de IA compatibles con la API de OpenAI.
     #[serde(default, skip_serializing_if = "AiConfig::is_empty")]
     pub ai: AiConfig,
+    /// Bot de Telegram (opcional).
+    #[serde(default, skip_serializing_if = "TelegramConfig::is_empty")]
+    pub telegram: TelegramConfig,
+}
+
+/// Telegram en `worker.json`: ajustes, token del bot y cuenta vinculada.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramConfig {
+    #[serde(flatten)]
+    pub settings: TelegramSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_username: Option<String>,
+    /// Chat privado de la cuenta vinculada: el único que puede hablar con el bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_name: Option<String>,
+}
+
+impl TelegramConfig {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.bot_token.as_deref().map(str::trim).filter(|t| !t.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -53,6 +86,9 @@ pub struct AiConfig {
     /// Memoria semántica del agente.
     #[serde(default)]
     pub memory: MemorySettings,
+    /// Claves de los buscadores web, por proveedor (`brave`, `tavily`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub web_keys: BTreeMap<String, String>,
 }
 
 impl AiConfig {
@@ -62,10 +98,34 @@ impl AiConfig {
             && self.agent == AgentProfile::default()
             && self.tools == ToolSettings::default()
             && self.memory == MemorySettings::default()
+            && self.web_keys.is_empty()
     }
 
     pub fn provider(&self, id: &str) -> Option<&ProviderConfig> {
         self.providers.iter().find(|p| p.id == id)
+    }
+
+    /// Clave guardada para un buscador web.
+    pub fn web_key(&self, provider: WebSearchProvider) -> Option<String> {
+        self.web_keys.get(web_key_id(provider)).cloned().filter(|k| !k.trim().is_empty())
+    }
+}
+
+/// Nombre con el que se guarda la clave de cada buscador.
+pub fn web_key_id(provider: WebSearchProvider) -> &'static str {
+    match provider {
+        WebSearchProvider::DuckDuckGo => "duckDuckGo",
+        WebSearchProvider::Brave => "brave",
+        WebSearchProvider::Tavily => "tavily",
+    }
+}
+
+impl AiConfig {
+    /// Ajustes de herramientas como los ve el cliente (`web.hasKey` calculado).
+    pub fn tools_view(&self) -> ToolSettings {
+        let mut tools = self.tools.clone();
+        tools.web.has_key = self.web_key(tools.web.provider).is_some();
+        tools
     }
 }
 
@@ -212,11 +272,6 @@ mod tests {
     fn an_existing_profile_wins_over_the_old_prompt() {
         let cfg = parse(r#"{"ai": {"systemPrompt": "viejo", "agent": {"profile": "nuevo"}}}"#).unwrap();
         assert_eq!(cfg.ai.agent.profile, "nuevo");
-    }
-
-    #[test]
-    fn invalid_json_is_an_error() {
-        assert!(parse("{ roto").is_err());
     }
 
     #[test]

@@ -229,6 +229,22 @@ async fn ai_set_sandbox(state: State<'_, AppState>, sandbox: SandboxSettings) ->
     state.send(state.http.put(state.url("/ai/sandbox")?).json(&sandbox)).await
 }
 
+#[derive(Serialize)]
+struct WebTest {
+    query: String,
+}
+
+#[tauri::command]
+async fn ai_set_web(state: State<'_, AppState>, input: WebSettingsInput) -> CmdResult<AiSettings> {
+    state.send(state.http.put(state.url("/ai/web")?).json(&input)).await
+}
+
+/// Búsqueda de prueba con la config guardada.
+#[tauri::command]
+async fn ai_test_web(state: State<'_, AppState>, query: String) -> CmdResult<Vec<WebSearchResult>> {
+    state.post("/ai/web/test", &WebTest { query }).await
+}
+
 #[tauri::command]
 async fn ai_evaluate_command(state: State<'_, AppState>, request: EvaluateCommand) -> CmdResult<CommandEvaluation> {
     state.post("/ai/tools/evaluate", &request).await
@@ -416,6 +432,90 @@ async fn app_opened(state: State<'_, AppState>) -> CmdResult<AppOpened> {
     state.post("/app/opened", &serde_json::json!({})).await
 }
 
+// ---------------------------------------------------------------- skills
+
+/// Codifica un segmento de ruta (los nombres de skill son kebab-case, pero
+/// por las dudas no se manda nada que rompa la URL).
+fn path_segment(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+#[tauri::command]
+async fn list_skills(state: State<'_, AppState>) -> CmdResult<Vec<Skill>> {
+    state.get("/skills").await
+}
+
+#[tauri::command]
+async fn create_skill(state: State<'_, AppState>, input: SkillInput) -> CmdResult<Skill> {
+    state.post("/skills", &input).await
+}
+
+#[tauri::command]
+async fn update_skill(state: State<'_, AppState>, name: String, input: SkillInput) -> CmdResult<Skill> {
+    let url = state.url(&format!("/skills/{}", path_segment(&name)))?;
+    state.send(state.http.put(url).json(&input)).await
+}
+
+#[tauri::command]
+async fn delete_skill(state: State<'_, AppState>, name: String) -> CmdResult<()> {
+    let url = state.url(&format!("/skills/{}", path_segment(&name)))?;
+    state.send(state.http.delete(url)).await
+}
+
+// ---------------------------------------------------------------- telegram
+
+#[tauri::command]
+async fn telegram_status(state: State<'_, AppState>) -> CmdResult<TelegramStatus> {
+    state.get("/telegram").await
+}
+
+/// Guarda el token del bot (el worker lo valida contra Telegram) y arranca el bot.
+#[tauri::command]
+async fn telegram_set_token(state: State<'_, AppState>, token: String) -> CmdResult<TelegramStatus> {
+    let body = TelegramTokenInput { token };
+    let res = state.send(state.http.put(state.url("/telegram/token")?).json(&body)).await;
+    drop(zeroize::Zeroizing::new(body.token));
+    res
+}
+
+#[tauri::command]
+async fn telegram_remove_token(state: State<'_, AppState>) -> CmdResult<TelegramStatus> {
+    state.send(state.http.delete(state.url("/telegram/token")?)).await
+}
+
+#[tauri::command]
+async fn telegram_set_settings(state: State<'_, AppState>, settings: TelegramSettings) -> CmdResult<TelegramStatus> {
+    state.send(state.http.put(state.url("/telegram/settings")?).json(&settings)).await
+}
+
+/// Pide un código para vincular la cuenta de Telegram.
+#[tauri::command]
+async fn telegram_start_pairing(state: State<'_, AppState>) -> CmdResult<TelegramStatus> {
+    state.post("/telegram/pairing", &serde_json::json!({})).await
+}
+
+/// Desvincula la cuenta y cancela un código pendiente.
+#[tauri::command]
+async fn telegram_unpair(state: State<'_, AppState>) -> CmdResult<TelegramStatus> {
+    state.send(state.http.delete(state.url("/telegram/pairing")?)).await
+}
+
+#[tauri::command]
+async fn telegram_test(state: State<'_, AppState>) -> CmdResult<()> {
+    state.post("/telegram/test", &serde_json::json!({})).await
+}
+
+/// Borra la conversación de Telegram (no toca el chat de la app).
+#[tauri::command]
+async fn telegram_clear_chat(state: State<'_, AppState>) -> CmdResult<()> {
+    state.send(state.http.delete(state.url("/telegram/chat")?)).await
+}
+
 // ---------------------------------------------------------------- seguridad
 
 #[tauri::command]
@@ -449,6 +549,48 @@ async fn cancel_security_scan(state: State<'_, AppState>, id: String) -> CmdResu
 #[tauri::command]
 async fn analyze_security_scan(state: State<'_, AppState>, id: String) -> CmdResult<SecurityScan> {
     state.post(&format!("/security/scans/{id}/analyze"), &serde_json::json!({})).await
+}
+
+// ---------------------------------------------------------------- tareas
+
+#[tauri::command]
+async fn list_tasks(state: State<'_, AppState>) -> CmdResult<Vec<Task>> {
+    state.get("/tasks").await
+}
+
+/// Una tarea con el final de su registro (`tail` = bytes del final).
+#[tauri::command]
+async fn get_task(state: State<'_, AppState>, id: String, tail: Option<u64>) -> CmdResult<TaskDetail> {
+    let mut path = format!("/tasks/{}", path_segment(&id));
+    if let Some(tail) = tail {
+        path.push_str(&format!("?tail={tail}"));
+    }
+    state.get(&path).await
+}
+
+#[tauri::command]
+async fn start_task(state: State<'_, AppState>, input: TaskInput) -> CmdResult<Task> {
+    state.post("/tasks", &input).await
+}
+
+#[tauri::command]
+async fn cancel_task(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.post(&format!("/tasks/{}/cancel", path_segment(&id)), &serde_json::json!({})).await
+}
+
+#[tauri::command]
+async fn delete_task(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.send(state.http.delete(state.url(&format!("/tasks/{}", path_segment(&id)))?)).await
+}
+
+#[tauri::command]
+async fn pi_status(state: State<'_, AppState>) -> CmdResult<PiStatus> {
+    state.get("/tasks/pi").await
+}
+
+#[tauri::command]
+async fn set_task_settings(state: State<'_, AppState>, settings: TaskSettings) -> CmdResult<AiSettings> {
+    state.send(state.http.put(state.url("/tasks/settings")?).json(&settings)).await
 }
 
 #[tauri::command]
@@ -598,6 +740,8 @@ pub fn run() {
             ai_evaluate_command,
             ai_sandbox_status,
             ai_set_sandbox,
+            ai_set_web,
+            ai_test_web,
             list_routines,
             create_routine,
             update_routine,
@@ -605,12 +749,31 @@ pub fn run() {
             run_routine,
             preview_routine,
             app_opened,
+            list_skills,
+            create_skill,
+            update_skill,
+            delete_skill,
+            telegram_status,
+            telegram_set_token,
+            telegram_remove_token,
+            telegram_set_settings,
+            telegram_start_pairing,
+            telegram_unpair,
+            telegram_test,
+            telegram_clear_chat,
             list_security_scans,
             start_security_scan,
             get_security_scan,
             delete_security_scan,
             cancel_security_scan,
             analyze_security_scan,
+            list_tasks,
+            get_task,
+            start_task,
+            cancel_task,
+            delete_task,
+            pi_status,
+            set_task_settings,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la aplicación");
@@ -640,6 +803,12 @@ mod tests {
     fn sse_joins_multiline_data_and_skips_comments() {
         let mut sse = SseBuffer::default();
         assert_eq!(sse.push(b": keep-alive\n\ndata: a\ndata: b\n\n"), vec!["a\nb"]);
+    }
+
+    #[test]
+    fn skill_names_are_encoded_as_path_segments() {
+        assert_eq!(path_segment("notas-personales"), "notas-personales");
+        assert_eq!(path_segment("a b/ñ"), "a%20b%2F%C3%B1");
     }
 
     #[test]

@@ -15,10 +15,8 @@ use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
-use super::memory::memory_ctx;
 use crate::state::{ApiResult, AppError, AppState, provider_of};
-use crate::turn::{self, ChatBusy};
-use crate::{agent, chats, config, context};
+use crate::{chats, context, conversations, turn};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -33,57 +31,38 @@ async fn get_chat() -> ApiResult<Conversation> {
     Ok(Json(conv))
 }
 
-/// Sistema y herramientas como en una respuesta con comandos habilitados.
-fn chat_context_of(st: &AppState) -> anyhow::Result<(ContextInfo, String, config::AiConfig)> {
-    let ai_cfg = st.config.read().unwrap().ai.clone();
-    let tools = Some(ai_cfg.tools.clone()).filter(|t| t.enabled);
-    let memory = memory_ctx(st, &ai_cfg).is_some();
-    let system_prompt = agent::system_prompt(&ai_cfg.agent, tools.as_ref(), memory);
-    let defs = agent::tool_defs(tools.is_some(), memory);
-    let conv = chats::load()?;
-    Ok((agent::context_info(&system_prompt, &conv, defs.as_ref(), &ai_cfg.agent), system_prompt, ai_cfg))
-}
-
 async fn chat_context(State(st): State<AppState>) -> ApiResult<ContextInfo> {
-    Ok(Json(chat_context_of(&st)?.0))
+    let conv = conversations::load(Channel::App)?;
+    Ok(Json(turn::context_info(&st, Channel::App, &conv).0))
 }
 
 /// Compacta el historial ya, sin esperar a llegar al umbral.
 async fn compact_chat(State(st): State<AppState>) -> ApiResult<Conversation> {
-    let _busy = ChatBusy::acquire(&st)?;
-    let (_, system_prompt, ai_cfg) = chat_context_of(&st)?;
-    let mut conv = chats::load()?;
-    let provider_id = conv
-        .provider_id
-        .clone()
-        .or(ai_cfg.default_provider.clone())
-        .ok_or_else(|| AppError::bad("no hay proveedor"))?;
-    let provider = provider_of(&st, &provider_id)?;
-    let model = conv
-        .model
-        .clone()
-        .or(provider.default_model.clone())
-        .ok_or_else(|| AppError::bad("no hay modelo para resumir"))?;
+    let _lease = st.conversations.try_acquire(Channel::App)?;
+    let mut conv = conversations::load(Channel::App)?;
+    let (_, system_prompt, agent) = turn::context_info(&st, Channel::App, &conv);
+    let (provider, model) = conversations::agent_model(&st).map_err(|e| AppError::bad(format!("{e:#}")))?;
     // Al forzar, se conserva literal sólo lo más reciente (≈ un cuarto del umbral).
-    let index = context::compact(&st.http, &provider, &model, &mut conv, &system_prompt, ai_cfg.agent.compact_at)
+    let index = context::compact(&st.http, &provider, &model, &mut conv, &system_prompt, agent.compact_at)
         .await
         .map_err(|e| AppError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
     if index.is_none() {
         return Err(AppError::bad("no hay nada viejo para compactar: todo el historial es reciente"));
     }
-    chats::save(&conv)?;
+    conversations::save(Channel::App, &conv)?;
     Ok(Json(conv))
 }
 
-/// Borra el historial del chat principal.
+/// Borra el historial del chat de la app.
 async fn clear_chat(State(st): State<AppState>) -> Result<StatusCode, AppError> {
-    let _busy = ChatBusy::acquire(&st)?;
-    // Se conserva el último proveedor y modelo usados.
-    let conv = chats::load().unwrap_or_default();
-    chats::save(&Conversation { updated_at: chats::now(), messages: Vec::new(), ..conv })?;
+    let _lease = st.conversations.try_acquire(Channel::App)?;
+    let conv = conversations::load(Channel::App).unwrap_or_default();
+    conversations::save(Channel::App, &Conversation { updated_at: chats::now(), messages: Vec::new(), ..conv })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Mensaje del chat de la app. El modelo elegido en el chat pasa a ser el
+/// modelo del agente (también para Telegram y las rutinas).
 async fn send_message(
     State(st): State<AppState>,
     Json(req): Json<SendMessage>,
@@ -96,22 +75,21 @@ async fn send_message(
     if model.is_empty() {
         return Err(AppError::bad("elegí un modelo"));
     }
-    let provider = provider_of(&st, &req.provider_id)?;
-    let busy = ChatBusy::acquire(&st)?;
-    let mut conv = chats::load()?;
+    provider_of(&st, &req.provider_id)?;
+    let lease = st.conversations.try_acquire(Channel::App)?;
+    conversations::set_agent_model(&st, &req.provider_id, &model)?;
 
-    let now = chats::now();
-    conv.messages.push(ChatMessage::new(ChatRole::User, content, now));
-    conv.provider_id = Some(provider.id.clone());
-    conv.model = Some(model.clone());
-    conv.updated_at = now;
-    chats::save(&conv)?;
-
-    let turn = turn::build(&st, conv, provider, model, req.temperature, req.allow_tools);
+    let request = conversations::Request {
+        message: ChatMessage::new(ChatRole::User, content, chats::now()),
+        allow_tools: req.allow_tools,
+        temperature: req.temperature,
+        background: false,
+    };
     let (tx, rx) = mpsc::channel::<ChatStreamEvent>(256);
     tokio::spawn(async move {
-        let _busy = busy;
-        agent::run(turn, tx).await;
+        if let Err(e) = conversations::respond(&st, lease, request, tx).await {
+            tracing::warn!("chat: {e:#}");
+        }
     });
 
     let stream = ReceiverStream::new(rx).filter_map(|ev| Some(Ok(Event::default().json_data(ev).ok()?)));

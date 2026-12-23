@@ -17,7 +17,7 @@
     toLocalInput,
     type Schedule,
   } from "./routines";
-  import type { AppEvent, Routine, RoutineInput, RoutinePreview, RoutineTrigger } from "./types";
+  import type { AppEvent, Routine, Channel, RoutineInput, RoutinePreview, RoutineTrigger } from "./types";
 
   let {
     routine = null,
@@ -39,6 +39,7 @@
   let name = $state(start?.name ?? "");
   let task = $state(start?.task ?? "");
   let enabled = $state(start?.enabled ?? true);
+  let channel = $state<Channel>(start?.channel ?? "app");
   let kind = $state<Kind>(startTrigger?.type ?? "schedule");
   let schedule = $state<Schedule>(
     startTrigger?.type === "schedule" ? parseCron(startTrigger.cron) : { ...DEFAULT_SCHEDULE },
@@ -58,6 +59,17 @@
   $effect(() => {
     nameInput?.focus();
   });
+
+  // Para saber si Telegram está vinculado.
+  $effect(() => {
+    if (app.connected) untrack(() => app.refreshTelegram());
+  });
+  let telegramReady = $derived(!!app.telegram?.paired);
+
+  function openTelegramSettings() {
+    onclose();
+    app.openSettings("telegram");
+  }
 
   let trigger = $derived.by((): RoutineTrigger | null => {
     if (kind === "schedule") {
@@ -111,7 +123,7 @@
     if (!canSave || !trigger) return;
     saving = true;
     error = null;
-    const input: RoutineInput = { name: name.trim(), task: task.trim(), trigger, enabled };
+    const input: RoutineInput = { name: name.trim(), task: task.trim(), trigger, enabled, channel };
     try {
       if (routine) await api.updateRoutine(routine.id, input);
       else await api.createRoutine(input);
@@ -208,6 +220,13 @@
         </select>
         {#if event === "powerOff"}
           <p class="faint small">Corre antes de apagar el servidor desde la app (hasta ~3 minutos) y después se apaga.</p>
+        {:else if event === "systemBoot"}
+          <p class="faint small">
+            Corre cuando el worker arranca en los primeros minutos después de prender la máquina; no cuando sólo se reinicia
+            el worker.
+          </p>
+        {:else if event === "workerStarted"}
+          <p class="faint small">Corre cada vez que arranca el worker: al prender la máquina y también al reiniciarlo.</p>
         {/if}
       {/if}
 
@@ -224,6 +243,43 @@
           </span>
         {:else}
           <Icon name="loader" size={13} class="spin" /> <span class="faint">Revisando…</span>
+        {/if}
+      </div>
+
+      <div class="field">
+        <span class="label">Dónde responde</span>
+        <div class="tabs" role="radiogroup" aria-label="Dónde responde">
+          <button type="button" role="radio" aria-checked={channel === "app"} class={{ active: channel === "app" }} onclick={() => (channel = "app")}>
+            <Icon name="sparkles" size={13} /> App
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={channel === "telegram"}
+            class={{ active: channel === "telegram" }}
+            onclick={() => (channel = "telegram")}
+            disabled={!telegramReady && channel !== "telegram"}
+            title={telegramReady ? undefined : "Primero vinculá tu cuenta de Telegram"}
+          >
+            <Icon name="send" size={13} /> Telegram
+          </button>
+        </div>
+        {#if channel === "telegram"}
+          {#if telegramReady}
+            <p class="faint small">Corre en la conversación de Telegram y la respuesta te llega al teléfono.</p>
+          {:else}
+            <p class="err small">
+              <Icon name="alert" size={13} /> Telegram no está vinculado: la rutina va a fallar hasta que lo vincules.
+              <button type="button" class="link" onclick={openTelegramSettings}>Ir a Ajustes → Telegram</button>
+            </p>
+          {/if}
+        {:else if !telegramReady}
+          <p class="faint small">
+            Para que responda por Telegram, vinculá tu cuenta en
+            <button type="button" class="link" onclick={openTelegramSettings}>Ajustes → Telegram</button>.
+          </p>
+        {:else}
+          <p class="faint small">Corre en el chat de la app y el resultado aparece ahí.</p>
         {/if}
       </div>
 
@@ -311,6 +367,23 @@
   }
   .tabs button:hover {
     color: var(--text);
+  }
+  .tabs button:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  .tabs button:disabled:hover {
+    color: var(--text-dim);
+  }
+  .link {
+    all: unset;
+    color: var(--accent);
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .link:focus-visible {
+    outline: 2px solid var(--accent);
   }
   .tabs button.active {
     background: var(--accent-soft);

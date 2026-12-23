@@ -79,9 +79,19 @@ class ChatStore {
     }
   }
 
-  /** Arranca con el último proveedor/modelo usado si sigue existiendo. */
+  /**
+   * Arranca con el modelo del agente (el mismo en todos los canales) o, si no
+   * hay, con el último proveedor/modelo usado en el chat, si sigue existiendo.
+   */
   private pickModel() {
     if (this.providerId && this.settings?.providers.some((p) => p.id === this.providerId)) return;
+    const agent = this.settings?.agent;
+    if (agent?.providerId && this.settings?.providers.some((p) => p.id === agent.providerId)) {
+      const p = this.settings.providers.find((x) => x.id === agent.providerId);
+      this.providerId = agent.providerId;
+      this.model = agent.model || p?.defaultModel || "";
+      return;
+    }
     const last = this.current?.providerId;
     if (last && this.settings?.providers.some((p) => p.id === last)) {
       this.providerId = last;
@@ -172,6 +182,10 @@ class ChatStore {
           temperature: null,
           allowTools: this.toolsEnabled && this.allowTools,
         });
+        // El worker adopta este modelo como el del agente (en todos los canales).
+        if (this.settings) {
+          this.settings.agent = { ...this.settings.agent, providerId: this.providerId, model: this.model.trim() };
+        }
       } catch (e) {
         // El worker no aceptó el pedido: el mensaje no quedó guardado.
         this.streaming = null;

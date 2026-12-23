@@ -182,6 +182,14 @@ pub enum WorkerEvent {
         ok: bool,
         error: Option<String>,
     },
+    /// Cambió el estado de Telegram (conexión, vinculación, ajustes).
+    TelegramChanged,
+    /// Se creó, cambió o borró una skill.
+    SkillsChanged,
+    /// Cambió una tarea en segundo plano (o la lista): volver a pedirla.
+    TasksChanged {
+        id: Option<String>,
+    },
     /// Cambió un escaneo de seguridad (progreso, fase, resultado): volver a pedirlo.
     SecurityScanChanged {
         id: String,
@@ -313,6 +321,13 @@ pub struct AgentProfile {
     /// Tamaño de contexto a partir del cual se compacta el historial.
     #[serde(default = "default_compact_at")]
     pub compact_at: usize,
+    /// Modelo del agente, el mismo en todos los canales (la app lo cambia al
+    /// elegir otro en el chat). Si falta, el modelo por defecto del proveedor
+    /// por defecto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 fn default_agent_name() -> String {
@@ -334,6 +349,8 @@ impl Default for AgentProfile {
             profile: String::new(),
             context_limit: DEFAULT_CONTEXT_LIMIT,
             compact_at: DEFAULT_COMPACT_AT,
+            provider_id: None,
+            model: None,
         }
     }
 }
@@ -482,6 +499,70 @@ pub struct ToolSettings {
     /// Aislamiento y límites de recursos de los comandos.
     #[serde(default)]
     pub sandbox: SandboxSettings,
+    /// Búsqueda web y lectura de páginas.
+    #[serde(default)]
+    pub web: WebSettings,
+    /// Tareas en segundo plano y delegación a pi.
+    #[serde(default)]
+    pub tasks: TaskSettings,
+}
+
+/// Dónde busca el agente en internet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WebSearchProvider {
+    /// Sin clave, a pedido: DuckDuckGo corta las búsquedas automáticas seguidas.
+    #[default]
+    DuckDuckGo,
+    /// Brave Search API (necesita clave).
+    Brave,
+    /// Tavily (necesita clave).
+    Tavily,
+}
+
+impl WebSearchProvider {
+    pub fn needs_key(self) -> bool {
+        !matches!(self, Self::DuckDuckGo)
+    }
+}
+
+/// Herramientas `web_search` y `read_page` del agente principal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSettings {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub provider: WebSearchProvider,
+    /// Hay clave guardada para el proveedor (sólo lectura: la clave nunca viaja al cliente).
+    #[serde(default)]
+    pub has_key: bool,
+}
+
+impl Default for WebSettings {
+    fn default() -> Self {
+        Self { enabled: true, provider: WebSearchProvider::default(), has_key: false }
+    }
+}
+
+/// `PUT /api/ai/web`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSettingsInput {
+    pub enabled: bool,
+    pub provider: WebSearchProvider,
+    /// `None` = no tocar la clave; `""` = borrarla.
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+/// `POST /api/ai/web/test`: una búsqueda de prueba.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSearchResult {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
 }
 
 /// Cómo corren los comandos de la IA: aislados con bubblewrap y con límites
@@ -594,6 +675,8 @@ impl Default for ToolSettings {
             default_cwd: None,
             timeout_secs: default_timeout(),
             sandbox: SandboxSettings::default(),
+            web: WebSettings::default(),
+            tasks: TaskSettings::default(),
         }
     }
 }
@@ -754,6 +837,9 @@ pub struct ChatMessage {
     /// tarea de una rutina que se disparó sola.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routine: Option<RoutineRef>,
+    /// Aviso de que terminó una tarea en segundo plano (no lo escribió el usuario).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskRef>,
 }
 
 impl ChatMessage {
@@ -773,6 +859,7 @@ impl ChatMessage {
             recalled: Vec::new(),
             compaction: None,
             routine: None,
+            task: None,
         }
     }
 }
@@ -870,7 +957,7 @@ pub enum ChatStreamEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AppEvent {
-    /// Arrancó el worker (por ejemplo, al prender el servidor).
+    /// Arrancó el worker (al prender el servidor o al reiniciar el worker).
     WorkerStarted,
     /// Se abrió la app de escritorio.
     AppOpened,
@@ -878,10 +965,14 @@ pub enum AppEvent {
     FirstOpenOfDay,
     /// Se pidió apagar el servidor desde la app: corre antes de apagar.
     PowerOff,
+    /// Se prendió la máquina del servidor: arrancó el worker en los primeros
+    /// minutos después del booteo (no cuando sólo se reinicia el worker).
+    SystemBoot,
 }
 
 impl AppEvent {
-    pub const ALL: [AppEvent; 4] = [Self::WorkerStarted, Self::AppOpened, Self::FirstOpenOfDay, Self::PowerOff];
+    pub const ALL: [AppEvent; 5] =
+        [Self::SystemBoot, Self::WorkerStarted, Self::AppOpened, Self::FirstOpenOfDay, Self::PowerOff];
 
     /// Descripción corta, en español.
     pub fn label(self) -> &'static str {
@@ -890,6 +981,7 @@ impl AppEvent {
             Self::AppOpened => "cada vez que se abre la app",
             Self::FirstOpenOfDay => "la primera vez que se abre la app en el día",
             Self::PowerOff => "al apagar el servidor desde la app",
+            Self::SystemBoot => "al prender la máquina del servidor",
         }
     }
 }
@@ -917,6 +1009,30 @@ pub enum RoutineOrigin {
     Agent,
 }
 
+/// Por dónde habla el agente principal. Cada canal tiene su conversación
+/// (no se mezclan), pero es el mismo agente con las mismas herramientas,
+/// memoria, rutinas y skills. También es donde corre una rutina.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Channel {
+    /// El chat de la app.
+    #[default]
+    App,
+    /// La conversación de Telegram (si está vinculado).
+    Telegram,
+}
+
+impl Channel {
+    pub const ALL: [Channel; 2] = [Self::App, Self::Telegram];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::App => "el chat de la app",
+            Self::Telegram => "Telegram",
+        }
+    }
+}
+
 /// Una tarea que el agente principal hace solo, por horario o por evento.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -927,6 +1043,8 @@ pub struct Routine {
     pub task: String,
     pub trigger: RoutineTrigger,
     pub enabled: bool,
+    #[serde(default)]
+    pub channel: Channel,
     #[serde(default)]
     pub created_by: RoutineOrigin,
     pub created_at: u64,
@@ -958,6 +1076,8 @@ pub struct RoutineInput {
     pub trigger: RoutineTrigger,
     #[serde(default = "yes")]
     pub enabled: bool,
+    #[serde(default)]
+    pub channel: Channel,
 }
 
 /// Marca en el chat de un mensaje que disparó una rutina.
@@ -988,6 +1108,352 @@ pub struct AppOpened {
     pub first_of_day: bool,
     /// Rutinas que se dispararon.
     pub routines: usize,
+}
+
+// ---------------------------------------------------------------- tareas en segundo plano
+//
+// El agente principal puede dejar trabajo corriendo sin bloquear la
+// conversación: delegarle una tarea a un agente de código **pi** o arrancar
+// un **proceso** largo. Al lanzarse pasan por la lista de vigilancia y el
+// juez; pi corre en una caja más estricta (sólo escribe en la carpeta de la
+// tarea, sin credenciales). Al terminar, el agente avisa por el canal desde
+// donde se pidió.
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskKind {
+    /// Una tarea delegada al agente de código pi.
+    #[default]
+    Pi,
+    /// Un comando de shell largo (build, script, servidor de prueba…).
+    Command,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskState {
+    #[default]
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+    /// Se cortó por tiempo.
+    TimedOut,
+    /// El worker se reinició mientras corría.
+    Interrupted,
+}
+
+impl TaskState {
+    pub fn is_running(self) -> bool {
+        self == Self::Running
+    }
+}
+
+/// Quién lanzó la tarea.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskOrigin {
+    #[default]
+    Agent,
+    User,
+}
+
+/// Una tarea en segundo plano.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    pub id: String,
+    pub kind: TaskKind,
+    pub title: String,
+    /// Pi: el pedido. Command: el comando.
+    pub input: String,
+    pub cwd: String,
+    /// Canal donde se avisa al terminar.
+    pub channel: Channel,
+    pub origin: TaskOrigin,
+    /// Pi: el modelo con el que corre.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub state: TaskState,
+    /// Segundos Unix.
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    pub timeout_minutes: u32,
+    /// Cómo se decidió lanzarla (lista de vigilancia / juez).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<ToolDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Pi: su respuesta final. Command: las últimas líneas de la salida.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Si la carpeta es un repo de git: qué cambió (`git status` + `git diff --stat`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Pi: herramientas que usó (cantidad) y costo informado, si hay.
+    #[serde(default)]
+    pub steps: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// Tamaño del registro en bytes.
+    #[serde(default)]
+    pub log_bytes: u64,
+}
+
+/// Una tarea con el final de su registro (`GET /api/tasks/{id}`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDetail {
+    pub task: Task,
+    pub log: String,
+    /// El registro se recortó (se muestra sólo el final).
+    pub truncated: bool,
+}
+
+/// Lanzar una tarea desde la app (`POST /api/tasks`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskInput {
+    pub kind: TaskKind,
+    pub title: String,
+    pub input: String,
+    pub cwd: String,
+    #[serde(default)]
+    pub timeout_minutes: Option<u32>,
+}
+
+/// Marca en la conversación del aviso de una tarea terminada.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskRef {
+    pub id: String,
+    pub title: String,
+    pub state: TaskState,
+}
+
+/// Ajustes de las tareas en segundo plano y de pi (`PUT /api/tasks/settings`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSettings {
+    /// El agente puede lanzar tareas en segundo plano.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Pi: proveedor de ceci cuya clave usa (tiene que ser OpenRouter). Si
+    /// falta, pi usa su propia configuración (`pi` → `/login`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_provider_id: Option<String>,
+    /// Pi: modelo (por ejemplo `anthropic/claude-sonnet-4.5` en OpenRouter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_model: Option<String>,
+    /// Pi: nivel de razonamiento (`off`, `low`, `medium`, `high`…).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_thinking: Option<String>,
+    /// Tareas corriendo a la vez, como máximo.
+    #[serde(default = "default_max_running")]
+    pub max_running: u8,
+    /// Tiempo por defecto y máximo (minutos).
+    #[serde(default = "default_task_timeout")]
+    pub default_timeout_minutes: u32,
+    #[serde(default = "default_task_max_timeout")]
+    pub max_timeout_minutes: u32,
+    /// Avisar por el canal de origen al terminar.
+    #[serde(default = "yes")]
+    pub notify: bool,
+}
+
+fn default_max_running() -> u8 {
+    2
+}
+
+fn default_task_timeout() -> u32 {
+    60
+}
+
+fn default_task_max_timeout() -> u32 {
+    240
+}
+
+impl Default for TaskSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pi_provider_id: None,
+            pi_model: None,
+            pi_thinking: None,
+            max_running: default_max_running(),
+            default_timeout_minutes: default_task_timeout(),
+            max_timeout_minutes: default_task_max_timeout(),
+            notify: true,
+        }
+    }
+}
+
+/// Si pi está instalado en el worker (`GET /api/tasks/pi`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiStatus {
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// Listo para correr con la configuración actual (o por qué no).
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+// ---------------------------------------------------------------- skills
+
+/// Quién escribió una skill.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SkillOrigin {
+    #[default]
+    User,
+    Agent,
+}
+
+/// Mini skill del agente principal: una convención corta escrita en
+/// markdown (dónde guardar las notas, en qué formato, con qué comando
+/// buscar…) que el agente sigue siempre igual. Las escribe él mismo o el
+/// usuario. El agente ve el índice (nombre + cuándo usarla) y lee el
+/// contenido cuando le hace falta.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Skill {
+    /// Identificador en kebab-case (`notas`, `agenda`, `gastos`…).
+    pub name: String,
+    /// Cuándo usarla, en una oración: es lo que ve el agente en el índice.
+    pub description: String,
+    /// La convención, en markdown.
+    pub content: String,
+    pub enabled: bool,
+    pub created_by: SkillOrigin,
+    /// Segundos Unix.
+    pub created_at: u64,
+    pub updated_at: u64,
+    /// Quién la cambió por última vez.
+    pub updated_by: SkillOrigin,
+}
+
+/// Alta o edición de una skill (`POST /api/skills`, `PUT /api/skills/{name}`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillInput {
+    pub name: String,
+    pub description: String,
+    pub content: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+// ---------------------------------------------------------------- telegram
+//
+// Una conexión opcional con un bot de Telegram para hablar con el agente
+// principal desde el teléfono. La conversación de Telegram es aparte de la
+// del chat de la app (no se mezclan), pero es el mismo agente: mismo perfil,
+// memoria, rutinas y herramientas.
+
+/// Ajustes de Telegram (`PUT /api/telegram/settings`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramSettings {
+    /// Escuchar y responder mensajes.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Desde Telegram el agente puede ejecutar comandos (con el juez, como en la app).
+    #[serde(default = "yes")]
+    pub allow_tools: bool,
+    /// Avisar cuando el servidor lleva un rato sin hacer nada.
+    #[serde(default = "yes")]
+    pub idle_nudge: bool,
+    /// Minutos sin actividad antes de avisar.
+    #[serde(default = "default_idle_minutes")]
+    pub idle_minutes: u32,
+    /// Horario sin avisos de inactividad (hora local del worker): de
+    /// `quiet_from` a `quiet_to` (puede cruzar la medianoche). Iguales = sin silencio.
+    #[serde(default = "default_quiet_from")]
+    pub quiet_from: u8,
+    #[serde(default = "default_quiet_to")]
+    pub quiet_to: u8,
+}
+
+fn default_idle_minutes() -> u32 {
+    60
+}
+
+fn default_quiet_from() -> u8 {
+    23
+}
+
+fn default_quiet_to() -> u8 {
+    8
+}
+
+impl Default for TelegramSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow_tools: true,
+            idle_nudge: true,
+            idle_minutes: default_idle_minutes(),
+            quiet_from: default_quiet_from(),
+            quiet_to: default_quiet_to(),
+        }
+    }
+}
+
+/// Código para vincular la cuenta de Telegram: se manda `/start <code>` al
+/// bot (o se abre `link`) desde el teléfono.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramPairing {
+    pub code: String,
+    /// `https://t.me/<bot>?start=<code>`.
+    pub link: String,
+    /// Segundos Unix.
+    pub expires_at: u64,
+}
+
+/// Estado de Telegram (`GET /api/telegram`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramStatus {
+    pub settings: TelegramSettings,
+    /// Hay token del bot guardado (el token nunca viaja al cliente).
+    pub has_token: bool,
+    /// `@usuario` del bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_username: Option<String>,
+    /// Hay una cuenta de Telegram vinculada.
+    pub paired: bool,
+    /// Nombre de la cuenta vinculada ("Juan (@juan)").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_name: Option<String>,
+    /// El worker está recibiendo mensajes del bot ahora.
+    pub connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Vinculación pendiente.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<TelegramPairing>,
+    /// Mensajes en la conversación de Telegram.
+    pub messages: usize,
+    /// Segundos Unix de la última actividad del servidor (app, Telegram, agente, rutinas…).
+    pub last_activity_at: u64,
+}
+
+/// `PUT /api/telegram/token`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramTokenInput {
+    pub token: String,
 }
 
 // ---------------------------------------------------------------- seguridad

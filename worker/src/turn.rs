@@ -1,76 +1,56 @@
-//! Lo común a toda respuesta del agente principal, la pida el usuario o una
-//! rutina: el chat ocupado y el armado del turno con la config actual.
+//! Armado de un turno del agente principal con la config actual: lo mismo
+//! en todos los canales (herramientas, memoria, web, rutinas, skills), más
+//! la nota del canal y lo último de los otros canales.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use ceci_protocol::{AgentProfile, Channel, ContextInfo, Conversation};
 
-use axum::http::StatusCode;
-use ceci_protocol::Conversation;
-
-use crate::agent;
-use crate::config::ProviderConfig;
+use crate::agent::{self, MemoryCtx, PromptParts, WebCtx};
+use crate::config::{AiConfig, ProviderConfig};
 use crate::routes::memory::memory_ctx;
-use crate::state::{AppError, AppState};
+use crate::state::AppState;
+use crate::{conversations, skills};
 
-/// Marca el chat como ocupado (respondiendo, compactando o borrando) y lo
-/// libera al soltarse, aunque la tarea termine por error o se cancele.
-pub struct ChatBusy(Arc<AtomicBool>);
-
-impl ChatBusy {
-    /// Ocupa el chat o responde 409 si ya está ocupado.
-    pub fn acquire(st: &AppState) -> Result<Self, AppError> {
-        Self::try_flag(&st.chat_busy).ok_or_else(|| AppError(StatusCode::CONFLICT, "hay una respuesta en curso".into()))
-    }
-
-    /// Espera a que el chat se libere, hasta `max`.
-    pub async fn wait(st: &AppState, max: Duration) -> Option<Self> {
-        let start = Instant::now();
-        loop {
-            if let Some(b) = Self::try_flag(&st.chat_busy) {
-                return Some(b);
-            }
-            if start.elapsed() >= max {
-                return None;
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    }
-
-    fn try_flag(flag: &Arc<AtomicBool>) -> Option<Self> {
-        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Self(flag.clone()))
-    }
+/// Lo que puede usar el agente en un turno y su mensaje de sistema.
+pub struct Setup {
+    pub tools: Option<ceci_protocol::ToolSettings>,
+    pub tasks: bool,
+    pub memory: Option<MemoryCtx>,
+    pub web: Option<WebCtx>,
+    pub system_prompt: String,
 }
 
-impl Drop for ChatBusy {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
+/// Herramientas y mensaje de sistema para un canal.
+pub fn setup(st: &AppState, ai: &AiConfig, allow_tools: bool, channel: Channel) -> Setup {
+    let tools = Some(ai.tools.clone()).filter(|t| allow_tools && t.enabled);
+    let memory = memory_ctx(st, ai);
+    let w = &ai.tools.web;
+    let web = (w.enabled && (!w.provider.needs_key() || ai.web_key(w.provider).is_some()))
+        .then(|| WebCtx { provider: w.provider, key: ai.web_key(w.provider) });
+    let tasks = tools.is_some() && ai.tools.tasks.enabled;
+    let system_prompt = agent::system_prompt(
+        &ai.agent,
+        &PromptParts {
+            tools: tools.as_ref(),
+            memory: memory.is_some(),
+            web: web.is_some(),
+            tasks,
+            channel,
+            skills: skills::prompt(&st.skills),
+            others: conversations::other_channels(channel),
+        },
+    );
+    Setup { tools, tasks, memory, web, system_prompt }
 }
 
-/// Proveedor y modelo del chat principal (los últimos usados, o los por defecto).
-pub fn chat_model(st: &AppState) -> anyhow::Result<(ProviderConfig, String)> {
-    let conv = crate::chats::load()?;
-    let ai_cfg = st.config.read().unwrap().ai.clone();
-    let provider_id = conv
-        .provider_id
-        .clone()
-        .or(ai_cfg.default_provider.clone())
-        .ok_or_else(|| anyhow::anyhow!("no hay ningún proveedor de IA configurado"))?;
-    let provider = ai_cfg
-        .provider(&provider_id)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("no existe el proveedor {provider_id}"))?;
-    let model = conv
-        .model
-        .clone()
-        .or(provider.default_model.clone())
-        .ok_or_else(|| anyhow::anyhow!("no hay modelo elegido: mandá un mensaje en el chat primero"))?;
-    Ok((provider, model))
+/// Tamaño estimado del contexto de la conversación de un canal.
+pub fn context_info(st: &AppState, channel: Channel, conv: &Conversation) -> (ContextInfo, String, AgentProfile) {
+    let ai = st.config.read().unwrap().ai.clone();
+    let s = setup(st, &ai, true, channel);
+    let defs = agent::tool_defs(s.tools.is_some(), s.memory.is_some(), s.web.is_some(), s.tasks);
+    (agent::context_info(&s.system_prompt, conv, defs.as_ref(), &ai.agent), s.system_prompt, ai.agent)
 }
 
-/// Turno del agente sobre `conv` (que ya termina con el pedido), con el
-/// perfil, las herramientas y la memoria de la config actual.
+/// Turno del agente sobre `conv` (que ya termina con el pedido).
 pub fn build(
     st: &AppState,
     conv: Conversation,
@@ -78,12 +58,11 @@ pub fn build(
     model: String,
     temperature: Option<f32>,
     allow_tools: bool,
+    channel: Channel,
 ) -> agent::Turn {
-    let ai_cfg = st.config.read().unwrap().ai.clone();
-    let tools = Some(ai_cfg.tools.clone()).filter(|t| allow_tools && t.enabled);
-    let memory = memory_ctx(st, &ai_cfg);
-    let system_prompt = agent::system_prompt(&ai_cfg.agent, tools.as_ref(), memory.is_some());
-    let decision_provider = ai_cfg.tools.decision_provider_id.as_deref().and_then(|id| ai_cfg.provider(id)).cloned();
+    let ai = st.config.read().unwrap().ai.clone();
+    let Setup { tools, tasks, memory, web, system_prompt } = setup(st, &ai, allow_tools, channel);
+    let decision_provider = ai.tools.decision_provider_id.as_deref().and_then(|id| ai.provider(id)).cloned();
     let user_request = conv.messages.last().map(|m| m.content.clone()).unwrap_or_default();
     agent::Turn {
         http: st.http.clone(),
@@ -92,25 +71,17 @@ pub fn build(
         temperature,
         system_prompt,
         conv,
-        agent: ai_cfg.agent.clone(),
+        agent: ai.agent.clone(),
         tools,
         decision_provider,
         user_request,
         memory,
         routines: st.routines.clone(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chat_busy_is_exclusive_and_released_on_drop() {
-        let flag = Arc::new(AtomicBool::new(false));
-        let first = ChatBusy::try_flag(&flag).expect("libre");
-        assert!(ChatBusy::try_flag(&flag).is_none(), "no puede haber dos a la vez");
-        drop(first);
-        assert!(ChatBusy::try_flag(&flag).is_some(), "se libera al soltarse");
+        skills: st.skills.clone(),
+        tasks,
+        app: st.clone(),
+        channel,
+        web,
+        _busy: Some(st.activity.busy()),
     }
 }

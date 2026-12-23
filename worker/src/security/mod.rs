@@ -285,6 +285,7 @@ pub fn start(st: &AppState, analyze: bool) -> Result<SecurityScan, AppError> {
     handle.update(|_| {});
     let st = st.clone();
     tokio::spawn(async move {
+        let _busy = st.activity.busy();
         tracing::info!("escaneo de seguridad {id}: relevamiento");
         let collected = scan::collect(&handle, &cancel).await;
         let outcome = match collected {
@@ -324,6 +325,7 @@ pub fn reanalyze(st: &AppState, id: &str) -> Result<SecurityScan, AppError> {
     handle.update(|_| {});
     let st = st.clone();
     tokio::spawn(async move {
+        let _busy = st.activity.busy();
         review::run(&st, &handle, &cancel).await;
         finish(&handle, if cancel.is_cancelled() { Err(None) } else { Ok(()) });
         st.security.release();
